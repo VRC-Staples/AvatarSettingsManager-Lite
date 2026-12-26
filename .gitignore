@@ -1,0 +1,43 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.idea/
+.vscode/
+*.code-workspace
+
+# GSD
+.gsd/
+
+# Unity generated (not part of the package)
+Library/
+Temp/
+UserSettings/
+unity-export.log
+
+# VPM package — never ignore
+!Packages/com.staples.asm-lite/
+
+# ── GSD baseline (auto-generated) ──
+.gsd
+*.swp
+*.swo
+*~
+.env
+.env.*
+!.env.example
+node_modules/
+.next/
+dist/
+build/
+__pycache__/
+*.pyc
+.venv/
+venv/
+target/
+vendor/
+*.log
+coverage/
+.cache/
+tmp/
