@@ -32,9 +32,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            git show "$BASE_SHA:ci/verify-commit-identity.sh" 2>/dev/null | bash -s -- "$BASE_SHA" "$HEAD_SHA"
+            git show "$BASE_SHA:Tools/ci/verify-commit-identity.sh" 2>/dev/null | bash -s -- "$BASE_SHA" "$HEAD_SHA"
           else
-            bash ci/verify-commit-identity.sh "$BASE_SHA" "$HEAD_SHA" --tags
+            bash Tools/ci/verify-commit-identity.sh "$BASE_SHA" "$HEAD_SHA" --tags
           fi
 
   lint:
@@ -96,21 +96,21 @@ jobs:
 
       - name: Generate .csproj files
         env:
-          UNITY_PATH: ci/unity-project/UnityManaged
+          UNITY_PATH: Tools/ci/unity-project/UnityManaged
           PACKAGE_PATH: Packages/com.staples.asm-lite
-          CI_PROJECT_PATH: ci/unity-project
+          CI_PROJECT_PATH: Tools/ci/unity-project
         run: |
-          chmod +x ci/generate-csproj.sh
-          ci/generate-csproj.sh
+          chmod +x Tools/ci/generate-csproj.sh
+          Tools/ci/generate-csproj.sh
 
       - name: Compile assemblies
         run: |
           set +e
-          cat ci/unity-project/ASMLite.Runtime.csproj > /tmp/runtime.csproj.txt
-          dotnet build ci/unity-project/ASMLite.Runtime.csproj --nologo -v diagnostic > /tmp/runtime-build.txt 2>&1
+          cat Tools/ci/unity-project/ASMLite.Runtime.csproj > /tmp/runtime.csproj.txt
+          dotnet build Tools/ci/unity-project/ASMLite.Runtime.csproj --nologo -v diagnostic > /tmp/runtime-build.txt 2>&1
           RT=$?
           echo "Runtime exit: $RT" >> /tmp/runtime-build.txt
-          dotnet build ci/unity-project/ASMLite.Editor.csproj --nologo -v diagnostic > /tmp/editor-build.txt 2>&1
+          dotnet build Tools/ci/unity-project/ASMLite.Editor.csproj --nologo -v diagnostic > /tmp/editor-build.txt 2>&1
           ET=$?
           echo "Editor exit: $ET" >> /tmp/editor-build.txt
           # Print tail of each for annotations
@@ -141,8 +141,8 @@ jobs:
       - name: Cache Unity Library
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ci/unity-project/Library
-          key: Library-${{ hashFiles('ci/unity-project/Packages/**', 'ci/unity-project/ProjectSettings/**') }}
+          path: Tools/ci/unity-project/Library
+          key: Library-${{ hashFiles('Tools/ci/unity-project/Packages/**', 'Tools/ci/unity-project/ProjectSettings/**') }}
           restore-keys: Library-
       - name: Run EditMode Tests
         shell: bash
@@ -169,7 +169,7 @@ jobs:
           fi
 
           UNITY_VERSION="$(awk -F': ' '/^m_EditorVersion:/ { print $2; exit }' \
-            ci/unity-project/ProjectSettings/ProjectVersion.txt)"
+            Tools/ci/unity-project/ProjectSettings/ProjectVersion.txt)"
           if [ -z "${UNITY_VERSION:-}" ]; then
             echo "::error::Failed to read Unity version from ProjectVersion.txt"
             exit 1
@@ -276,14 +276,14 @@ jobs:
 
           # Remove stale Unity lockfile so unity-editor can open the project.
           # The Temp/ dir is gitignored but may be checked out from prior runs.
-          rm -rf /github/workspace/ci/unity-project/Temp
+          rm -rf /github/workspace/Tools/ci/unity-project/Temp
 
 
           # Run tests against the shadow project.
           unity-editor \
             -nographics \
             -logFile /github/workspace/artifacts/editmode.log \
-            -projectPath ci/unity-project \
+            -projectPath Tools/ci/unity-project \
             -coverageResultsPath /github/workspace/CodeCoverage \
             -runTests \
             -testPlatform editmode \
