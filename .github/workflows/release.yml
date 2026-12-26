@@ -29,6 +29,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify publication history and annotated tags
+        shell: bash
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse --verify HEAD)
+          test "$source_sha" = "$EXPECTED"
+          bash Tools/ci/validators/verify-commit-identity.sh '' "$source_sha" --tags
 
       - name: Resolve version
         id: resolve
@@ -282,7 +295,7 @@ jobs:
           tag: "${{ env.version }}"
 
       - name: Make Release
-        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: |
             ${{ env.zipFile }}
