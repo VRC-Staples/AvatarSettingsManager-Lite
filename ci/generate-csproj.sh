@@ -5,10 +5,13 @@
 # CI_PROJECT_PATH: root of ci/unity-project
 set -euo pipefail
 
-REPO_ROOT="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-UNITY_ENGINE_DLL="${REPO_ROOT}/${UNITY_PATH}/UnityEngine.dll"
-UNITY_EDITOR_DLL="${REPO_ROOT}/${UNITY_PATH}/UnityEditor.dll"
+UNITY_PATH="${UNITY_PATH:-ci/unity-project/UnityManaged}"
+PACKAGE_PATH="${PACKAGE_PATH:-Packages/com.staples.asm-lite}"
+CI_PROJECT_PATH="${CI_PROJECT_PATH:-ci/unity-project}"
+
 VRC_SDK_BASE="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.base/Runtime/VRCSDK/Plugins/VRCSDKBase.dll"
 VRC_SDK3A="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A.dll"
 VRC_SDK3A_EDITOR="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A-Editor.dll"
@@ -22,15 +25,19 @@ cat > "${OUT_DIR}/ASMLite.Runtime.csproj" <<CSPROJ
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
     <Nullable>disable</Nullable>
-    <NoWarn>CS0649;CS0108;CS0414;CS1998</NoWarn>
+    <NoWarn>CS0649;CS0414</NoWarn>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="${REPO_ROOT}/${PACKAGE_PATH}/ASMLiteComponent.cs" />
   </ItemGroup>
   <ItemGroup>
-    <Reference Include="UnityEngine">
-      <HintPath>${UNITY_ENGINE_DLL}</HintPath>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="VRCSDKBase">
@@ -47,19 +54,35 @@ cat > "${OUT_DIR}/ASMLite.Editor.csproj" <<CSPROJ
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
     <Nullable>disable</Nullable>
-    <NoWarn>CS0649;CS0108;CS0414;CS1998</NoWarn>
+    <NoWarn>CS0649;CS0414</NoWarn>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <EnableNETAnalyzers>true</EnableNETAnalyzers>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="${REPO_ROOT}/${PACKAGE_PATH}/Editor/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
-    <Reference Include="UnityEngine">
-      <HintPath>${UNITY_ENGINE_DLL}</HintPath>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEngine.CoreModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
-    <Reference Include="UnityEditor">
-      <HintPath>${UNITY_EDITOR_DLL}</HintPath>
+    <Reference Include="UnityEngine.AnimationModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEngine.AnimationModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEditor.CoreModule">
+      <HintPath>${REPO_ROOT}/${UNITY_PATH}/UnityEditor.CoreModule.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="VRCSDKBase">
@@ -79,7 +102,9 @@ cat > "${OUT_DIR}/ASMLite.Editor.csproj" <<CSPROJ
       <Private>false</Private>
     </Reference>
   </ItemGroup>
-  <ProjectReference Include="${REPO_ROOT}/${CI_PROJECT_PATH}/ASMLite.Runtime.csproj" />
+  <ItemGroup>
+    <ProjectReference Include="${REPO_ROOT}/${CI_PROJECT_PATH}/ASMLite.Runtime.csproj" />
+  </ItemGroup>
 </Project>
 CSPROJ
 

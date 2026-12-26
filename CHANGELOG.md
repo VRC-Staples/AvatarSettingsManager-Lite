@@ -4,16 +4,40 @@ All notable changes to ASM-Lite are documented here.
 
 ---
 
+## [Unreleased]
+
+## [1.0.7] - 2026-04-09
+
+### Changed
+- Reverted delivery architecture from direct avatar-descriptor injection back to generated-assets + VRCFury FullController wiring. Build now regenerates managed FX, expression parameter, and menu assets for deterministic VF pickup at upload time.
+- Preserved the shared single-Int control model: `ASMLite_Ctrl` remains the only control trigger, encoding Save/Load/Clear as `(slot-1)*3+1/2/3`.
+- Preserved local-only parameter behavior: `ASMLite_Ctrl`, backup (`ASMLite_Bak_*`), and default (`ASMLite_Def_*`) parameters remain non-synced and consume zero expression sync bits.
+
+### Added
+- EditMode test coverage for VRCFury FullController delivery: prefab contract tests verify generated asset presence and structure; prefab wiring tests verify VRCFury FullController field wiring; VRCFury pipeline tests assert Build() writes to generated assets without mutating the live avatar descriptor.
+
 ## [1.0.6] - 2026-04-06
+
+### Added
+- Unity EditMode test workflow (`unity-test.yml`) runs the full integration test suite via GameCI on push to `dev` and is required to pass before release.
+- Auto-tag workflow (`auto-tag.yml`) creates a version tag on `main` when `package.json` changes, replacing the manual dispatch release trigger.
+- Nightly prerelease workflow (`nightly.yml`) builds and publishes a prerelease from `dev` daily at 05:00 UTC and on every `dev` push.
+- Gitleaks secret-scan workflow (`secret-scan.yml`) runs weekly to detect committed credentials.
+- Fail-closed release gate enforces that compile, test, and listing checks all pass before the release artifact is published.
+- Dependabot config for GitHub Actions dependency updates.
+- `ci/verify-release-gate.ps1` and `ci/verify-shadow-project-hygiene.ps1` scripts for local gate validation.
 
 ### Fixed
 - EditMode test compile stability improved in Unity batchmode by switching driver assertions in `ASMLiteFXControllerTests` to `VRC_AvatarParameterDriver`, removing a brittle direct dependency on `VRCAvatarParameterDriver` type resolution.
 - CI C# compile pipeline now resolves VRChat SDK dependencies consistently by ensuring required SDK plugin DLLs are tracked in the CI Unity project package tree.
 - Generated CI project files now disable default SDK compile globs to avoid pulling unrelated package sources into the compile check.
+- Silent Editor build failure fixed by propagating both Runtime and Editor csproj exit codes via bitwise OR.
+- All `uses:` workflow action references SHA-pinned to prevent supply chain drift.
 
 ### Changed
 - CI compile check targets `netstandard2.1` for generated projects and no longer depends on Mono setup in workflow.
-- README now includes workflow and release badges for compile status, VPM listing status, latest release, and license.
+- README compile badge now tracks `main` branch. Unity Tests badge added.
+- `.mcp.json` removed from version control.
 
 ---
 
@@ -24,7 +48,7 @@ All notable changes to ASM-Lite are documented here.
 - VRCFury Toggle parameters (e.g. `Clothing_Rezz`) are now reliably backed up and restored. The previous clone-based discovery could produce parameter names that diverged from the actual runtime names, causing Copy drivers to silently miss those parameters.
 
 ### Changed
-- ASM-Lite no longer uses a VRCFury FullController to inject content into the avatar. `Build()` now directly injects FX layers, expression parameters, and menu entries into the avatar descriptor at preprocess time (`callbackOrder=-2048`), after VRCFury has already merged its Toggle parameters. This eliminates the ordering dependency that caused stale content on first upload.
+- (Historical for 1.0.5; superseded by the Unreleased revert.) ASM-Lite temporarily removed VRCFury FullController delivery and directly injected FX layers, expression parameters, and menu entries into the avatar descriptor at preprocess time (`callbackOrder=-2048`) after VRCFury had merged Toggle parameters. This was later reverted back to generated-assets + FullController delivery.
 - Prefab simplified: only contains `ASMLiteComponent`. The VRCFury component and all reflection-based VRCFury type wiring have been removed from `ASMLitePrefabCreator` (~350 lines removed).
 - Parameter discovery no longer uses a pre-VRCFury clone build. ASM-Lite reads `avDesc.expressionParameters` directly, which already contains all VRCFury-injected parameters by the time `Build()` runs.
 - Control trigger parameter (`ASMLite_Ctrl`) is local-only and never synced. ASM-Lite takes zero synced bits from the expression parameter budget regardless of slot count.
