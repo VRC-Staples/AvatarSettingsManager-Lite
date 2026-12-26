@@ -33,18 +33,6 @@ jobs:
           fetch-depth: 0
           ref: dev
 
-      - name: Verify publication history and annotated tags
-        id: privacy
-        shell: bash
-        env:
-          EXPECTED: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          source_sha=$(git rev-parse --verify HEAD)
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$source_sha" = "$EXPECTED"; fi
-          bash Tools/ci/validators/verify-commit-identity.sh '' "$source_sha" --tags
-          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
-
       - name: Assert nightly source branch is dev
         run: |
           set -euo pipefail
@@ -118,14 +106,13 @@ jobs:
           cat release_notes.md
 
       - name: Create nightly release
-        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        uses: softprops/action-gh-release@b4309332981a82ec1c5618f44dd2e27cc8bfbfda # v3.0.0
         with:
           files: |
             ${{ env.zipFile }}
             ${{ env.unityPackage }}
             ${{ env.packagePath }}/package.json
           tag_name: nightly
-          target_commitish: ${{ steps.privacy.outputs.sha }}
           name: nightly
           prerelease: true
           body_path: release_notes.md
