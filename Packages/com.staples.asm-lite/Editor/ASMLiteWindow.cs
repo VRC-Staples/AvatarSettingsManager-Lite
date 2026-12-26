@@ -1,3 +1,4 @@
+using System;
 using System.Linq;
 using ASMLite;
 using UnityEditor;
@@ -13,8 +14,8 @@ namespace ASMLite.Editor
     ///   • Avatar hierarchy picker
     ///   • Slot count configuration (editable before add; locked after)
     ///   • Status / diagnostics panel
-    ///   • "Add ASM-Lite Prefab" button -- adds prefab and immediately bakes assets
-    ///   • "Rebuild ASM-Lite" button -- re-bakes when prefab already present
+    ///   • "Add ASM-Lite Prefab" button: adds prefab and immediately bakes assets
+    ///   • "Rebuild ASM-Lite" button: re-bakes when prefab already present
     /// </summary>
     public class ASMLiteWindow : EditorWindow
     {
@@ -23,16 +24,13 @@ namespace ASMLite.Editor
         private VRCAvatarDescriptor _selectedAvatar;
         private Vector2             _scrollPos;
 
-        // Pending slot count -- shown before the prefab is added, applied on add.
+        // Pending slot count: shown before the prefab is added, applied on add.
         private int _pendingSlotCount = 3;
 
-        // Pending control scheme -- shown before the prefab is added, applied on add.
-        private ControlScheme _pendingControlScheme = ControlScheme.SafeBool;
-
-        // Cached component reference -- rebuilt when avatar or scene changes.
+        // Cached component reference: rebuilt when avatar or scene changes.
         private ASMLiteComponent _cachedComponent;
 
-        // Cached LINQ Count() result -- avoids per-repaint enumeration.
+        // Cached LINQ Count() result: avoids per-repaint enumeration.
         // -1 means invalid; recomputed lazily in DrawStatus.
         private int _cachedCustomParamCount = -1;
 
@@ -40,25 +38,23 @@ namespace ASMLite.Editor
         // -1 means no build has run yet this session.
         private int _discoveredParamCount = -1;
 
-        // Pending icon mode -- shown before the prefab is added, applied on add.
+        // Pending icon mode: shown before the prefab is added, applied on add.
         private IconMode _pendingIconMode = IconMode.MultiColor;
 
-        // Pending gear index -- shown before the prefab is added, applied on add.
+        // Pending gear index: shown before the prefab is added, applied on add.
         private int _pendingSelectedGearIndex = 0;
 
-        // Pending custom icons -- shown before the prefab is added, applied on add.
+        // Pending custom icons: shown before the prefab is added, applied on add.
         private Texture2D[] _pendingCustomIcons = new Texture2D[3];
 
-        // Pending action icon mode -- shown before the prefab is added, applied on add.
+        // Pending action icon mode: shown before the prefab is added, applied on add.
         private ActionIconMode _pendingActionIconMode = ActionIconMode.Default;
 
-        // Pending custom action icons -- used when _pendingActionIconMode is Custom.
+        // Pending custom action icons: used when _pendingActionIconMode is Custom.
         private Texture2D _pendingCustomSaveIcon;
         private Texture2D _pendingCustomLoadIcon;
         private Texture2D _pendingCustomClearIcon;
 
-        // Icons foldout -- collapsed by default (progressive disclosure)
-        private bool _showIconSettings = false;
 
         // ── Wheel Preview Cache ───────────────────────────────────────────────
 
@@ -70,18 +66,45 @@ namespace ASMLite.Editor
         private Texture2D   _previewClearIcon;
         private Texture2D   _previewBackIcon;
 
-        // Signature of the last preview build -- used to detect staleness.
+        // Signature of the last preview build: used to detect staleness.
         private int    _previewSlotCount      = -1;
         private int    _previewIconMode       = -1;
         private int    _previewGearIndex      = -1;
         private int    _previewActionIconMode = -1;
 
+        // Cached arrays for the main wheel. Rebuilt only when slot count or icons change.
+        private Texture2D[] _mainWheelIcons;
+        private string[]    _mainWheelLabels;
+
+        // Sub-wheel arrays are invariant -- allocate once as static readonly.
+        private static readonly string[] s_subWheelLabels = { "Back", "Save", "Load", "Clear" };
+
         // Fallback grey square drawn when a custom icon slot is unassigned.
         private Texture2D _previewFallback;
+
+        // Bundled action icons: loaded once and held until domain reload.
+        // These paths never change at runtime so there is no reason to reload
+        // them on every preview cache invalidation.
+        private Texture2D _cachedIconSave;
+        private Texture2D _cachedIconLoad;
+        private Texture2D _cachedIconClear;
 
         // ── Banner ────────────────────────────────────────────────────────────
 
         private const string BannerPath = "Packages/com.staples.asm-lite/Icons/banner.png";
+
+        // ── Radial wheel style cache ──────────────────────────────────────────
+
+        // Colors declared once -- Color is a struct but declaring as static readonly
+        // makes the intent explicit and avoids accidental per-call reconstruction.
+        private static readonly Color s_wheelColorMain   = new Color(0.14f, 0.18f, 0.20f);
+        private static readonly Color s_wheelColorBorder = new Color(0.10f, 0.35f, 0.38f);
+        private static readonly Color s_wheelColorInner  = new Color(0.21f, 0.24f, 0.27f);
+        private static readonly Color s_separatorColor   = new Color(0.10f, 0.35f, 0.38f, 0.20f);
+
+        // GUIStyle cached across repaints. Rebuilt lazily when null (domain reload).
+        // Only fontSize is updated per call; cloning on every repaint is expensive.
+        private GUIStyle _radialLabelStyle;
         private const float  BannerAspect = 1200f / 520f; // slightly shorter so the UI, not the banner, remains dominant
 
         // Loaded once on first draw, never reloaded mid-session.
@@ -96,14 +119,6 @@ namespace ASMLite.Editor
         private static readonly GUIContent s_slotCountLabelPending =
             new GUIContent("Slot Count",
                 "How many preset slots to add. Each slot lets you save and load a full set of avatar settings.");
-
-        private static readonly GUIContent s_schemeLabelActive =
-            new GUIContent("Control Scheme",
-                "How slot buttons are wired up. SafeBool is simpler; CompactInt saves sync budget on avatars with lots of slots.");
-
-        private static readonly GUIContent s_schemeLabelPending =
-            new GUIContent("Control Scheme",
-                "How slot buttons will be wired up. SafeBool is simpler; CompactInt saves sync budget on avatars with lots of slots.");
 
         // ── Open ──────────────────────────────────────────────────────────────
 
@@ -138,15 +153,7 @@ namespace ASMLite.Editor
                     EditorGUILayout.Space(8);
                     DrawSettings();
                     SectionSeparator();
-                    _showIconSettings = EditorGUILayout.Foldout(
-                        _showIconSettings, "Icon Settings", toggleOnLabelClick: true);
-                    if (_showIconSettings)
-                    {
-                        DrawIconMode();
-                        DrawActionIcons();
-                        EditorGUILayout.Space(8);
-                        DrawWheelPreview();
-                    }
+                    DrawIconSettingsSection();
                     SectionSeparator();
                     DrawStatus();
                     EditorGUILayout.Space(16);
@@ -180,13 +187,13 @@ namespace ASMLite.Editor
         {
             EditorGUILayout.Space(6);
             Rect r = GUILayoutUtility.GetRect(1f, 1f, GUILayout.ExpandWidth(true));
-            EditorGUI.DrawRect(r, new Color(0.10f, 0.35f, 0.38f, 0.20f));
+            EditorGUI.DrawRect(r, s_separatorColor);
             EditorGUILayout.Space(6);
         }
 
         private void DrawHeader()
         {
-            // Load banner texture once -- null after domain reload until first draw.
+            // Load banner texture once: null after domain reload until first draw.
             if (_bannerTexture == null)
                 _bannerTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(BannerPath);
 
@@ -212,7 +219,7 @@ namespace ASMLite.Editor
                 // Fallback when banner hasn't been imported yet.
                 EditorGUILayout.Space(6);
                 EditorGUILayout.LabelField(".Staples. ASM-Lite", EditorStyles.boldLabel);
-                EditorGUILayout.LabelField("Avatar Settings Manager -- Lite Edition", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField("Avatar Settings Manager: Lite Edition", EditorStyles.miniLabel);
             }
         }
 
@@ -254,11 +261,11 @@ namespace ASMLite.Editor
 
             var component = GetOrRefreshComponent();
 
-            // Use the Unity-aware null check (operator bool) -- a C# != null check
+            // Use the Unity-aware null check (operator bool): a C# != null check
             // passes for destroyed UnityEngine.Objects, which would throw on field access.
             if (component)
             {
-                // Prefab is present -- slot count still editable, but a rebuild
+                // Prefab is present: slot count still editable, but a rebuild
                 // is needed to apply changes to the generated assets.
                 int newSlot = EditorGUILayout.IntSlider(
                     s_slotCountLabelActive,
@@ -277,43 +284,39 @@ namespace ASMLite.Editor
             }
             else
             {
-                // No prefab yet -- user can configure before adding.
+                // No prefab yet: user can configure before adding.
                 _pendingSlotCount = EditorGUILayout.IntSlider(
                     s_slotCountLabelPending,
                     _pendingSlotCount, 1, 8);
             }
 
-            // ── Control scheme ──
-            if (component)
-            {
-                var newScheme = (ControlScheme)EditorGUILayout.EnumPopup(
-                    s_schemeLabelActive, component.controlScheme);
-                if (newScheme != component.controlScheme)
-                {
-                    Undo.RecordObject(component, "Change ASM-Lite Control Scheme");
-                    component.controlScheme = newScheme;
-                    EditorUtility.SetDirty(component);
-                }
-            }
-            else
-            {
-                _pendingControlScheme = (ControlScheme)EditorGUILayout.EnumPopup(
-                    s_schemeLabelPending, _pendingControlScheme);
-            }
 
-            // Scheme description HelpBox -- resolve from whichever source is active
-            var activeScheme = component ? component.controlScheme : _pendingControlScheme;
-            string schemeDesc = activeScheme == ControlScheme.CompactInt
-                ? "Compact (1 shared Int): Uses a single synced Int parameter for all slots.\nMaximum parameter budget savings -- recommended for avatars with many other synced parameters."
-                : "Safe (3 bools/slot): Uses 3 synced Bool parameters per slot.\nSimplest setup -- recommended for avatars with a small parameter budget.";
-            EditorGUILayout.HelpBox(schemeDesc, MessageType.None);
+        }
+
+        private void DrawIconSettingsSection()
+        {
+            EditorGUILayout.LabelField("Icon Settings", EditorStyles.boldLabel);
+            EditorGUILayout.Space(6);
+
+            EditorGUILayout.BeginVertical("box");
+            DrawIconMode();
+            EditorGUILayout.EndVertical();
+
+            EditorGUILayout.Space(6);
+
+            EditorGUILayout.BeginVertical("box");
+            DrawActionIcons();
+            EditorGUILayout.EndVertical();
+
+            EditorGUILayout.Space(8);
+            DrawWheelPreview();
         }
 
         private void DrawIconMode()
         {
             var component = GetOrRefreshComponent();
 
-            EditorGUILayout.LabelField("Icons", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Slot Icons", EditorStyles.miniBoldLabel);
 
             // Determine current mode and slot count based on whether component exists
             int currentSlotCount = component ? component.slotCount : _pendingSlotCount;
@@ -385,7 +388,7 @@ namespace ASMLite.Editor
                 case IconMode.MultiColor:
                 {
                     EditorGUILayout.HelpBox(
-                        "Each slot gets a unique gear color.\nSlots 1\u20134: Blue, Red, Green, Purple\nSlots 5\u20138: Cyan, Orange, Pink, Yellow",
+                        "Each slot gets a unique gear color.\nSlots 1-4: Blue, Red, Green, Purple\nSlots 5-8: Cyan, Orange, Pink, Yellow",
                         MessageType.None);
                     break;
                 }
@@ -422,12 +425,14 @@ namespace ASMLite.Editor
         /// <summary>
         /// Draws the Action Icons section. Allows the user to choose between the
         /// bundled Save/Load/Clear Preset icons (Default) or custom Texture2D icons
-        /// (Custom). Custom icons apply globally -- the same three textures are used
+        /// (Custom). Custom icons apply globally: the same three textures are used
         /// across all slot submenus.
         /// </summary>
         private void DrawActionIcons()
         {
             var component = GetOrRefreshComponent();
+
+            EditorGUILayout.LabelField("Action Icons", EditorStyles.miniBoldLabel);
 
             ActionIconMode currentMode = component ? component.actionIconMode : _pendingActionIconMode;
 
@@ -574,12 +579,14 @@ namespace ASMLite.Editor
             }
             else
             {
-                _previewSaveIcon  = AssetDatabase.LoadAssetAtPath<Texture2D>(
-                    "Packages/com.staples.asm-lite/Icons/Save.png")  ?? _previewFallback;
-                _previewLoadIcon  = AssetDatabase.LoadAssetAtPath<Texture2D>(
-                    "Packages/com.staples.asm-lite/Icons/Load.png")  ?? _previewFallback;
-                _previewClearIcon = AssetDatabase.LoadAssetAtPath<Texture2D>(
-                    "Packages/com.staples.asm-lite/Icons/Reset.png") ?? _previewFallback;
+                // Load once and hold -- these paths never change. The ??= null check
+                // also handles post-domain-reload resets (Unity clears instance fields).
+                _cachedIconSave  ??= AssetDatabase.LoadAssetAtPath<Texture2D>(ASMLiteAssetPaths.IconSave);
+                _cachedIconLoad  ??= AssetDatabase.LoadAssetAtPath<Texture2D>(ASMLiteAssetPaths.IconLoad);
+                _cachedIconClear ??= AssetDatabase.LoadAssetAtPath<Texture2D>(ASMLiteAssetPaths.IconReset);
+                _previewSaveIcon  = _cachedIconSave  ?? _previewFallback;
+                _previewLoadIcon  = _cachedIconLoad  ?? _previewFallback;
+                _previewClearIcon = _cachedIconClear ?? _previewFallback;
             }
 
             _previewSlotCount      = slotCount;
@@ -611,11 +618,11 @@ namespace ASMLite.Editor
             // Load back arrow once.
             if (_previewBackIcon == null)
                 _previewBackIcon = AssetDatabase.LoadAssetAtPath<Texture2D>(
-                    "Packages/com.staples.asm-lite/Icons/BackArrow.png") ?? _previewFallback;
+                    ASMLiteAssetPaths.IconBackArrow) ?? _previewFallback;
 
-            EditorGUILayout.LabelField("Expression Menu Preview", EditorStyles.boldLabel);
+            EditorGUILayout.LabelField("Expression Menu Preview", EditorStyles.miniBoldLabel);
             EditorGUILayout.LabelField(
-                "Approximate representation of how your menus will appear in VRChat.",
+                "Preview of generated menu icon placement.",
                 EditorStyles.wordWrappedMiniLabel);
             EditorGUILayout.Space(4);
 
@@ -645,25 +652,32 @@ namespace ASMLite.Editor
                 return;
 
             // Main wheel: Back at top, then user slot icons.
-            var mainIcons  = new Texture2D[slotCount + 1];
-            var mainLabels = new string[slotCount + 1];
-            mainIcons[0]  = _previewBackIcon;
-            mainLabels[0] = "Back";
-            for (int i = 0; i < slotCount; i++)
+            // Rebuild cached arrays only when size or content changed (handled by
+            // RefreshPreviewCache above which sets _previewSlotCount when dirty).
+            if (_mainWheelIcons == null || _mainWheelIcons.Length != slotCount + 1
+                || _mainWheelLabels == null || _mainWheelLabels.Length != slotCount + 1)
             {
-                mainIcons[i + 1]  = _previewGearTextures[i];
-                mainLabels[i + 1] = $"Slot {i + 1}";
+                _mainWheelIcons  = new Texture2D[slotCount + 1];
+                _mainWheelLabels = new string[slotCount + 1];
+                _mainWheelLabels[0] = "Back";
+                for (int i = 0; i < slotCount; i++)
+                    _mainWheelLabels[i + 1] = $"Slot {i + 1}";
             }
-            DrawRadialWheel(mainRect, mainIcons, mainLabels);
+            _mainWheelIcons[0] = _previewBackIcon;
+            for (int i = 0; i < slotCount; i++)
+                _mainWheelIcons[i + 1] = _previewGearTextures[i];
+
+            DrawRadialWheel(mainRect, _mainWheelIcons, _mainWheelLabels);
 
             // Sub-wheel: Back at top, then Save/Load/Clear.
-            var subIcons  = new[] { _previewBackIcon, _previewSaveIcon, _previewLoadIcon, _previewClearIcon };
-            var subLabels = new[] { "Back", "Save", "Load", "Clear" };
-            DrawRadialWheel(subRect, subIcons, subLabels);
+            // Icon array must be rebuilt each repaint (action icons can change), but
+            // the label array is static readonly -- no per-frame allocation.
+            var subIcons = new[] { _previewBackIcon, _previewSaveIcon, _previewLoadIcon, _previewClearIcon };
+            DrawRadialWheel(subRect, subIcons, s_subWheelLabels);
 
             // Connector line.
             var origHandles = Handles.color;
-            Handles.color = new Color(0.1f, 0.35f, 0.38f, 0.6f);
+            Handles.color = new Color(s_wheelColorBorder.r, s_wheelColorBorder.g, s_wheelColorBorder.b, 0.6f);
             Handles.DrawLine(
                 new Vector3(mainRect.xMax, mainRect.center.y),
                 new Vector3(subRect.xMin,  subRect.center.y));
@@ -690,26 +704,21 @@ namespace ASMLite.Editor
             float iconSize   = rect.width * 0.22f;         // ~66px at 300
             float halfIcon   = iconSize * 0.5f;
 
-            // GM colors exactly.
-            var colorMain   = new Color(0.14f, 0.18f, 0.20f);
-            var colorBorder = new Color(0.10f, 0.35f, 0.38f);
-            var colorInner  = new Color(0.21f, 0.24f, 0.27f);
-
             var origColor   = GUI.color;
             var origHandles = Handles.color;
 
-            // Background fill (full circle approximated by square -- Handles clips it).
-            GUI.color = colorMain;
+            // Background fill (full circle approximated by square: Handles clips it).
+            GUI.color = s_wheelColorMain;
             GUI.DrawTexture(rect, Texture2D.whiteTexture);
             GUI.color = origColor;
 
             // Outer ring.
-            Handles.color = colorBorder;
+            Handles.color = s_wheelColorBorder;
             Handles.DrawWireDisc(new Vector3(cx, cy), Vector3.forward, outerR - 1f);
 
-            // Segment dividers -- 2px lines between icons, offset by half a step.
+            // Segment dividers: 2px lines between icons, offset by half a step.
             float angleStep = 360f / count;
-            Handles.color = new Color(colorBorder.r, colorBorder.g, colorBorder.b, 0.55f);
+            Handles.color = new Color(s_wheelColorBorder.r, s_wheelColorBorder.g, s_wheelColorBorder.b, 0.55f);
             for (int i = 0; i < count; i++)
             {
                 float a = Mathf.Deg2Rad * (i * angleStep - 90f + angleStep * 0.5f);
@@ -719,18 +728,23 @@ namespace ASMLite.Editor
             }
 
             // Inner hub circle (RadialInner color, with teal border).
-            Handles.color = colorInner;
+            Handles.color = s_wheelColorInner;
             Handles.DrawSolidDisc(new Vector3(cx, cy), Vector3.forward, innerR);
-            Handles.color = colorBorder;
+            Handles.color = s_wheelColorBorder;
             Handles.DrawWireDisc(new Vector3(cx, cy), Vector3.forward, innerR);
 
             // Icons and labels.
-            var labelStyle = new GUIStyle(EditorStyles.miniLabel)
+            // Reuse cached GUIStyle -- only update fontSize (depends on scale).
+            if (_radialLabelStyle == null)
             {
-                alignment = TextAnchor.UpperCenter,
-                fontSize  = Mathf.Max(7, Mathf.RoundToInt(8f * scale)),
-                normal    = { textColor = new Color(1f, 1f, 1f, 0.82f) }
-            };
+                _radialLabelStyle = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    alignment = TextAnchor.UpperCenter,
+                    normal    = { textColor = new Color(1f, 1f, 1f, 0.82f) }
+                };
+            }
+            _radialLabelStyle.fontSize = Mathf.Max(7, Mathf.RoundToInt(8f * scale));
+            var labelStyle = _radialLabelStyle;
 
             for (int i = 0; i < count; i++)
             {
@@ -772,7 +786,7 @@ namespace ASMLite.Editor
                 {
                     if (_discoveredParamCount >= 0)
                     {
-                        // Post-build count -- includes VRCFury Toggle/FullController params.
+                        // Post-build count: includes VRCFury Toggle/FullController params.
                         EditorGUILayout.HelpBox(
                             $"✓ {_discoveredParamCount} custom parameter(s) backed up across " +
                             $"{component.slotCount} slot(s).",
@@ -786,11 +800,11 @@ namespace ASMLite.Editor
                             if (_cachedCustomParamCount < 0)
                             {
                                 _cachedCustomParamCount = exprParams.parameters
-                                    .Count(p => !string.IsNullOrEmpty(p.name) && !p.name.StartsWith("ASMLite_"));
+                                    .Count(p => !string.IsNullOrEmpty(p.name) && !p.name.StartsWith("ASMLite_", StringComparison.Ordinal));
                             }
 
                             EditorGUILayout.HelpBox(
-                                $"✓ {_cachedCustomParamCount} custom parameter(s) detected -- rebuild to include VRCFury parameters.",
+                                $"✓ {_cachedCustomParamCount} custom parameter(s) detected: rebuild to include VRCFury parameters.",
                                 MessageType.Info);
                         }
                         else
@@ -801,25 +815,23 @@ namespace ASMLite.Editor
                         }
                     }
                 }
-                catch (System.Exception)
+                catch (System.Exception ex)
                 {
-                    // Asset is mid-reimport -- show a neutral message and wait for
+                    // Asset is mid-reimport: show a neutral message and wait for
                     // the next repaint when it will be stable again.
+                    // Log unexpected exceptions (non-reimport bugs would otherwise
+                    // be permanently hidden behind this UI message).
+                    if (Event.current.type == EventType.Layout)
+                    {
+                        Debug.LogWarning($"[ASM-Lite] Expression parameters draw failed: {ex.GetType().Name}: {ex.Message}");
+                        Repaint();
+                    }
                     EditorGUILayout.HelpBox(
                         "⚠ Expression parameters are currently being imported. Please wait.",
                         MessageType.Warning);
-                    // Gate Repaint on Layout to avoid a busy-spin loop when the
-                    // exception persists across multiple Repaint passes.
-                    if (Event.current.type == EventType.Layout)
-                        Repaint();
                 }
 
-                int syncedBits = component.controlScheme == ControlScheme.CompactInt
-                    ? 8
-                    : 3 * component.slotCount;
-                EditorGUILayout.HelpBox(
-                    $"ASM-Lite uses {syncedBits} / 256 synced bits",
-                    MessageType.Info);
+
             }
             else
             {
@@ -871,7 +883,7 @@ namespace ASMLite.Editor
             {
                 if (GUILayout.Button("Add ASM-Lite Prefab", GUILayout.Height(36)))
                 {
-                    // Defer past the current OnGUI pass -- CreatePrefab calls
+                    // Defer past the current OnGUI pass: CreatePrefab calls
                     // AssetDatabase.Refresh() which can trigger re-entrant layout
                     // events and leave BeginScrollView unmatched.
                     EditorApplication.delayCall += AddPrefabToAvatar;
@@ -881,7 +893,7 @@ namespace ASMLite.Editor
 
         // ── Logic ─────────────────────────────────────────────────────────────
 
-        // Per-frame component cache -- refreshed once per OnGUI call, not once per draw section.
+        // Per-frame component cache: refreshed once per OnGUI call, not once per draw section.
         private int _lastRefreshFrame = -1;
 
         private ASMLiteComponent GetOrRefreshComponent()
@@ -893,7 +905,7 @@ namespace ASMLite.Editor
             }
 
             // Refresh once per editor frame. Multiple Draw* calls in the same OnGUI
-            // invocation reuse the cached result -- avoids 3× GetComponentInChildren
+            // invocation reuse the cached result: avoids 3× GetComponentInChildren
             // per repaint and ensures consistent state within a single frame.
             int frame = Time.frameCount;
             if (frame != _lastRefreshFrame)
@@ -945,7 +957,6 @@ namespace ASMLite.Editor
             if (component != null)
             {
                 component.slotCount = _pendingSlotCount;
-                component.controlScheme = _pendingControlScheme;
                 component.iconMode = _pendingIconMode;
                 component.selectedGearIndex = _pendingSelectedGearIndex;
                 component.actionIconMode = _pendingActionIconMode;
@@ -988,8 +999,73 @@ namespace ASMLite.Editor
             if (component == null)
                 return;
 
+            // Check for stale prms entry from pre-1.0.5 prefab instances. If present,
+            // destroy the old instance and re-add a fresh prefab so the double-path
+            // that produces 2 extra synced parameters is removed before baking.
+            if (ASMLitePrefabCreator.HasStalePrmsEntry(component.gameObject))
+            {
+                Debug.Log("[ASM-Lite] Stale prms entry detected on prefab instance (pre-1.0.5). Replacing with current prefab to remove the double-registration path.");
+
+                // Capture settings before destroying the instance.
+                int savedSlotCount          = component.slotCount;
+                IconMode savedIconMode      = component.iconMode;
+                int savedGearIndex          = component.selectedGearIndex;
+                ActionIconMode savedActionIconMode = component.actionIconMode;
+                Texture2D savedCustomSave   = component.customSaveIcon;
+                Texture2D savedCustomLoad   = component.customLoadIcon;
+                Texture2D savedCustomClear  = component.customClearIcon;
+                Texture2D[] savedCustomIcons = component.customIcons != null
+                    ? (Texture2D[])component.customIcons.Clone() : new Texture2D[0];
+                Transform savedParent       = component.gameObject.transform.parent;
+
+                Undo.SetCurrentGroupName("Rebuild ASM-Lite (migration)");
+                int group = Undo.GetCurrentGroup();
+
+                Undo.DestroyObjectImmediate(component.gameObject);
+
+                ASMLitePrefabCreator.CreatePrefab();
+                var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
+                if (prefabAsset == null)
+                {
+                    Debug.LogError("[ASM-Lite] Could not load refreshed prefab after migration. Aborting rebuild.");
+                    return;
+                }
+
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset, savedParent);
+                var newComponent = instance.GetComponent<ASMLiteComponent>();
+                if (newComponent != null)
+                {
+                    newComponent.slotCount         = savedSlotCount;
+                    newComponent.iconMode          = savedIconMode;
+                    newComponent.selectedGearIndex = savedGearIndex;
+                    newComponent.actionIconMode    = savedActionIconMode;
+                    newComponent.customSaveIcon    = savedCustomSave;
+                    newComponent.customLoadIcon    = savedCustomLoad;
+                    newComponent.customClearIcon   = savedCustomClear;
+                    newComponent.customIcons       = savedCustomIcons;
+                }
+
+                Undo.RegisterCreatedObjectUndo(instance, "Rebuild ASM-Lite (migration)");
+                Undo.CollapseUndoOperations(group);
+
+                _cachedComponent  = null;
+                _lastRefreshFrame = -1;
+                component = GetOrRefreshComponent();
+
+                if (component == null)
+                {
+                    Debug.LogError("[ASM-Lite] Could not find component after migration. Aborting rebuild.");
+                    return;
+                }
+
+                Debug.Log("[ASM-Lite] Migration complete. Continuing with bake.");
+            }
+
             try
             {
+                // Strip stale VRCFury FullController components from pre-1.0.5 prefabs.
+                ASMLiteBuilder.MigrateStaleVRCFuryComponents(component);
+
                 int count = ASMLiteBuilder.Build(component);
                 if (count >= 0)
                     _discoveredParamCount = count;
@@ -1010,6 +1086,10 @@ namespace ASMLite.Editor
         {
             if (component == null || component.gameObject == null)
                 return;
+
+            // Clean up injected FX layers, params, and menu entries from the avatar
+            if (_selectedAvatar != null)
+                ASMLiteBuilder.CleanUpAvatarAssets(_selectedAvatar);
 
             Undo.SetCurrentGroupName("Remove ASM-Lite Prefab");
             int group = Undo.GetCurrentGroup();
@@ -1039,7 +1119,6 @@ namespace ASMLite.Editor
             if (existing != null)
             {
                 _pendingSlotCount = existing.slotCount;
-                _pendingControlScheme = existing.controlScheme;
                 _pendingIconMode = existing.iconMode;
                 _pendingSelectedGearIndex = existing.selectedGearIndex;
                 _pendingActionIconMode = existing.actionIconMode;

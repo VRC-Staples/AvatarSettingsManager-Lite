@@ -8,9 +8,9 @@ namespace ASMLite
 {
     /// <summary>
     /// Controls which icon set is displayed in the ASM-Lite radial menu.
-    /// SameColor  -- all gear icons tinted to match the avatar's active colour.
-    /// MultiColor -- each gear slot uses its own distinct colour icon.
-    /// Custom     -- user-supplied Texture2D icons from the customIcons array.
+    /// SameColor : all gear icons tinted to match the avatar's active colour.
+    /// MultiColor: each gear slot uses its own distinct colour icon.
+    /// Custom    : user-supplied Texture2D icons from the customIcons array.
     /// </summary>
     public enum IconMode
     {
@@ -22,8 +22,8 @@ namespace ASMLite
     /// <summary>
     /// Controls which icons are used for the Save, Load, and Clear Preset action buttons
     /// inside each slot submenu.
-    /// Default -- use the bundled Save.png, Load.png, Reset.png icons.
-    /// Custom  -- user-supplied Texture2D icons for each action type.
+    /// Default: use the bundled Save.png, Load.png, Reset.png icons.
+    /// Custom : user-supplied Texture2D icons for each action type.
     /// </summary>
     public enum ActionIconMode
     {
@@ -32,21 +32,10 @@ namespace ASMLite
     }
 
     /// <summary>
-    /// Controls how ASM-Lite encodes slot control parameters.
-    /// SafeBool   -- 3 synced Bool parameters per slot (simplest, costs 3×slotCount bits).
-    /// CompactInt -- 1 shared synced Int for all slots (costs 8 bits regardless of slot count).
-    /// </summary>
-    public enum ControlScheme
-    {
-        SafeBool   = 0,
-        CompactInt = 1,
-    }
-
-    /// <summary>
     /// ASM-Lite component. Add this to an avatar root (or any child GameObject) to
     /// enable the ASM-Lite slot system. Implements IEditorOnly so the VRChat SDK
     /// strips the component from the build, and IPreprocessCallbackBehaviour so the
-    /// builder runs before VRCFury merges its generated assets.
+    /// VRChat SDK invokes the builder during the avatar build pipeline.
     /// </summary>
     [AddComponentMenu("ASM-Lite/ASM-Lite Component")]
     [DisallowMultipleComponent]
@@ -80,12 +69,6 @@ namespace ASMLite
         /// </summary>
         [SerializeField]
         public Texture2D[] customIcons = new Texture2D[0];
-
-        /// <summary>
-        /// Which control parameter encoding scheme to use for synced slot operations.
-        /// </summary>
-        [SerializeField]
-        public ControlScheme controlScheme = ControlScheme.SafeBool;
 
         /// <summary>
         /// Which icon set to use for the Save, Load, and Clear Preset action buttons.
@@ -145,8 +128,11 @@ namespace ASMLite
         // ─── IPreprocessCallbackBehaviour ─────────────────────────────────────
 
         /// <summary>
-        /// PreprocessOrder 0 ensures this runs before VRCFury (which uses order 0 as
-        /// well but is registered later). Lower values run first.
+        /// PreprocessOrder controls ordering relative to other IPreprocessCallbackBehaviour
+        /// implementors on the avatar. The entire IPreprocessCallbackBehaviour phase runs
+        /// via PreprocessCallbackBehaviours (callbackOrder=-2048), which is after VRCFury's
+        /// main build (VrcfAvatarPreprocessor, callbackOrder=int.MinValue). Lower values
+        /// run earlier within the IPreprocessCallbackBehaviour phase.
         /// </summary>
         public int PreprocessOrder => -10;
 
@@ -172,7 +158,8 @@ namespace ASMLite
             }
             catch (TargetInvocationException ex)
             {
-                Debug.LogError("[ASM-Lite] Build failed.");
+                // Emit a single linked console entry so stack trace and message
+                // appear together and double-click-to-source works correctly.
                 Debug.LogException(ex.InnerException ?? ex);
                 return false;
             }
