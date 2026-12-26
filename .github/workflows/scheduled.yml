@@ -33,6 +33,18 @@ jobs:
           fetch-depth: 0
           ref: dev
 
+      - name: Verify publication history and annotated tags
+        id: privacy
+        shell: bash
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse --verify HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then test "$source_sha" = "$EXPECTED"; fi
+          bash Tools/ci/validators/verify-commit-identity.sh '' "$source_sha" --tags
+          echo "sha=$source_sha" >> "$GITHUB_OUTPUT"
+
       - name: Assert nightly source branch is dev
         run: |
           set -euo pipefail
@@ -113,6 +125,7 @@ jobs:
             ${{ env.unityPackage }}
             ${{ env.packagePath }}/package.json
           tag_name: nightly
+          target_commitish: ${{ steps.privacy.outputs.sha }}
           name: nightly
           prerelease: true
           body_path: release_notes.md

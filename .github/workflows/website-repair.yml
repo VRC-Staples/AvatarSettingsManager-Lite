@@ -3,6 +3,11 @@ name: Repair VCC Website
 
 on:
   workflow_dispatch:
+    inputs:
+      repair_stable_feed:
+        description: "Rebuild the stable VPM index from verified versioned ZIPs"
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -25,12 +30,31 @@ jobs:
     steps:
       - name: Checkout main repair
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify publication history and annotated tags
+        shell: bash
+        env:
+          EXPECTED: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse --verify HEAD)
+          test "$source_sha" = "$EXPECTED"
+          bash Tools/ci/validators/verify-commit-identity.sh '' "$source_sha" --tags
 
       - name: Test website repair
         run: python3 -m unittest discover -s Tools/ci/tests -p test_prepare_website_repair.py
 
       - name: Prepare website without changing the package feed
         run: python3 Tools/ci/prepare-website-repair.py _site
+
+      - name: Rebuild stable package bindings when explicitly requested
+        if: inputs.repair_stable_feed
+        run: |
+          python3 -m unittest discover -s Tools/ci/tests -p test_build_stable_listing.py
+          python3 Tools/ci/build-stable-listing.py _site
 
       - name: Setup Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
