@@ -72,9 +72,10 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void DirectDeliveryVerification_ReportsMissingRuntimeMarkers()
+        public void DirectDeliveryVerification_ReportsMissingRequiredContent()
         {
             bool verified = ASMLiteLifecycleVerification.VerifyDirectDeliveryState(
+                _ctx.Comp,
                 _ctx.AvDesc,
                 ASMLiteInstallationState.Detached,
                 vendorizedDir: string.Empty,
@@ -83,7 +84,41 @@ namespace ASMLite.Tests.Editor
 
             Assert.IsFalse(verified,
                 "A detached direct-delivery avatar without generated runtime markers should not verify.");
-            StringAssert.Contains("runtime markers", failureMessage);
+            StringAssert.Contains("required direct-delivery content", failureMessage);
+            Assert.AreEqual(_ctx.AvatarGo.name, failureContext);
+        }
+
+        [TestCase("parameters")]
+        [TestCase("menu")]
+        [TestCase("none")]
+        public void DirectDeliveryVerification_NullLayers_RejectsPartialDelivery(string markerSource)
+        {
+            _ctx.AvDesc.baseAnimationLayers = null;
+            if (markerSource == "parameters")
+            {
+                ASMLiteTestFixtures.AddExpressionParam(_ctx, ASMLiteBuilder.CtrlParam,
+                    VRCExpressionParameters.ValueType.Int);
+            }
+            else if (markerSource == "menu")
+            {
+                _ctx.MenuAsset.controls.Add(new VRCExpressionsMenu.Control
+                {
+                    name = ASMLiteBuilder.DefaultRootControlName,
+                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
+                });
+            }
+
+            bool expectedMarkers = markerSource == "parameters";
+            Assert.AreEqual(expectedMarkers, ASMLiteInstallationStateService.HasAsmLiteRuntimeMarkers(_ctx.AvDesc));
+            Assert.AreEqual(expectedMarkers ? ASMLiteInstallationState.Detached : ASMLiteInstallationState.NotInstalled,
+                ASMLiteInstallationStateService.Resolve(_ctx.AvDesc, null));
+
+            bool verified = ASMLiteLifecycleVerification.VerifyDirectDeliveryState(
+                _ctx.Comp, _ctx.AvDesc, ASMLiteInstallationState.Detached, string.Empty,
+                out string failureMessage, out string failureContext);
+
+            Assert.IsFalse(verified, "A parameter or menu marker cannot replace the missing FX delivery.");
+            StringAssert.Contains("required direct-delivery content", failureMessage);
             Assert.AreEqual(_ctx.AvatarGo.name, failureContext);
         }
 

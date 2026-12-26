@@ -76,31 +76,13 @@ namespace ASMLite.Tests.Editor
     {
         private const string SuiteName = nameof(ASMLiteInstallPathWiringTests);
 
-        [Test]
-        public void PrefabWiring_UsesTrimmedCustomInstallPrefix_WhenEnabled()
+        [TestCase(true, "  Avatars/ASM  ", "Avatars/ASM", TestName = "InstallPrefix_EnabledTextIsTrimmed")]
+        [TestCase(false, "Avatar/ShouldNotApply", "", TestName = "InstallPrefix_DisabledTextIsIgnored")]
+        [TestCase(true, "   ", "", TestName = "InstallPrefix_EnabledBlankIsEmpty")]
+        public void PrefabWiring_ResolvesInstallPrefix(bool enabled, string configuredPath, string expected)
         {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: true, customInstallPath: "  Avatars/ASM  ");
-
-            Assert.AreEqual("Avatars/ASM", resolvedPrefix,
-                "enabled custom install path must trim and serialize the FullController menu prefix.");
-        }
-
-        [Test]
-        public void PrefabWiring_FallsBackToEmptyPrefix_WhenDisabled()
-        {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: false, customInstallPath: "Avatar/ShouldNotApply");
-
-            Assert.AreEqual(string.Empty, resolvedPrefix,
-                "disabled custom install path must fail closed to empty FullController prefix even when text exists.");
-        }
-
-        [Test]
-        public void PrefabWiring_FallsBackToEmptyPrefix_WhenEnabledPathIsBlank()
-        {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: true, customInstallPath: "   ");
-
-            Assert.AreEqual(string.Empty, resolvedPrefix,
-                "blank enabled custom install path must fail closed to empty FullController prefix.");
+            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(enabled, configuredPath);
+            Assert.AreEqual(expected, resolvedPrefix);
         }
 
         [Test]
@@ -320,6 +302,58 @@ namespace ASMLite.Tests.Editor
             {
                 if (prefabInstance != null)
                     UnityEngine.Object.DestroyImmediate(prefabInstance);
+            }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void TrySyncInstallPathRouting_PrefabInstance_UnreadablePrefixFailsDespiteSuccessfulRouting(bool keepCustomPath)
+        {
+            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
+            try
+            {
+                UnityEngine.Object.DestroyImmediate(ctx.Comp.gameObject);
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab, ctx.AvDesc.transform);
+                var component = instance.GetComponent<ASMLiteComponent>();
+                Assert.IsTrue(PrefabUtility.IsPartOfPrefabInstance(component));
+                component.useCustomInstallPath = true;
+                component.customInstallPath = "Tools/PrefixFailure";
+                foreach (var behavior in instance.GetComponents<MonoBehaviour>())
+                {
+                    if (behavior != null && behavior.GetType().FullName == "VF.Model.VRCFury")
+                        UnityEngine.Object.DestroyImmediate(behavior);
+                }
+                var vf = instance.AddComponent<VF.Model.VRCFury>();
+                vf.content = new VF.Model.Feature.FullController
+                {
+                    menus = new[] { new VF.Model.Feature.MenuEntry() }
+                };
+                Assert.IsTrue(ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component).Success);
+                AssertRoutingHelperPaths(ctx.AvDesc, "Settings Manager", "Tools/PrefixFailure/Settings Manager", "Setup");
+
+                vf.content = new VF.Model.Feature.BrokenFullController
+                {
+                    menus = new[] { new VF.Model.Feature.MenuEntryWithoutPrefix() }
+                };
+                component.useCustomInstallPath = keepCustomPath;
+                Assert.AreSame(vf, ASMLiteTestFixtures.FindLiveVrcFuryComponent(instance));
+                Assert.IsNull(new SerializedObject(vf).FindProperty(ASMLiteDriftProbe.MenuPrefixPath),
+                    "The live payload must expose no readable prefix.");
+
+                var result = ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component);
+
+                Assert.IsFalse(result.Success, "Successful routing must not mask an unreadable direct prefix.");
+                Assert.AreEqual(ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed, result.Code);
+                Assert.AreEqual(ASMLiteDriftProbe.MenuPrefixPath, result.ContextPath);
+                if (keepCustomPath)
+                    AssertRoutingHelperPaths(ctx.AvDesc, "Settings Manager", "Tools/PrefixFailure/Settings Manager", "After failure");
+                else
+                    Assert.IsNull(ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing"));
+            }
+            finally
+            {
+                ASMLiteTestFixtures.TearDownTestAvatar(ctx.AvatarGo);
             }
         }
 

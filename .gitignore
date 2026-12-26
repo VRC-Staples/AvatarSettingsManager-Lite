@@ -49,6 +49,9 @@ venv/
 *.log
 tmp/
 
+# Local-only KikiASM Unity test project; never add avatar assets or caches to this repo.
+/KikiASM/
+
 # ── Unity Test Project for regression tests.
 Test Project/
 
@@ -101,3 +104,6 @@ Tools/ci/unity-project/Packages/com.vrchat.avatars/**/*
 !Tools/ci/unity-project/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A-Editor.dll
 !Tools/ci/unity-project/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A-Editor.dll.meta
 
+
+# rebMap session recordings
+.rebmap/

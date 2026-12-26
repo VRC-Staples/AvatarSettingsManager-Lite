@@ -455,6 +455,7 @@ namespace ASMLite.Tests.Editor
                 using (ASMLiteGeneratedAssetMirrorService.PushFailurePointForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.AfterStagedCopy))
                 {
                     LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\..*$"));
+                    LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\. Context: 'Assets/ASM-Lite/[^']+/GeneratedAssets__stage__[a-f0-9]{8}'\. Remediation: Disable the staged-copy failure injection after validating rollback behavior\. Diagnostic: \[ASM-Lite\] BUILD-302: \[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\..*$"));
                     window.VendorizeForAutomation();
                 }
 
@@ -910,14 +911,15 @@ namespace ASMLite.Tests.Editor
                 aid + " Expected exactly one populated FullController parameter fallback-group member.");
         }
 
-        private static void AssertCanonicalVendorizedGeneratedAssetsPath(
+        private void AssertCanonicalVendorizedGeneratedAssetsPath(
             string vendorizedGeneratedAssetsPath,
             string assertionMessage)
         {
             Assert.IsFalse(string.IsNullOrWhiteSpace(vendorizedGeneratedAssetsPath),
                 assertionMessage + " Expected a populated vendorized generated-assets folder path.");
-            Assert.IsTrue(vendorizedGeneratedAssetsPath.StartsWith("Assets/ASM-Lite/TestAvatar", StringComparison.Ordinal),
-                assertionMessage + " Expected the canonical vendorized generated-assets folder to stay under the TestAvatar vendorized root.");
+            Assert.IsTrue(AssetDatabase.IsValidFolder(vendorizedGeneratedAssetsPath), assertionMessage);
+            var ownership = ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(_ctx.AvDesc, vendorizedGeneratedAssetsPath);
+            Assert.IsTrue(ownership.Success, assertionMessage + " " + ownership.Message);
             Assert.IsTrue(vendorizedGeneratedAssetsPath.EndsWith("/GeneratedAssets", StringComparison.Ordinal),
                 assertionMessage + " Expected the canonical vendorized generated-assets folder to end with '/GeneratedAssets'.");
         }

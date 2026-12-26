@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security;
 using System.Text;
 using ASMLite.Editor;
@@ -118,6 +119,7 @@ namespace ASMLite.Tests.Editor
 
     internal interface IASMLiteSmokeOverlayHostRuntime
     {
+        bool AdmitSetupFixtureRecovery(out string detail);
         string GetActiveScenePath();
         void OpenScene(string scenePath);
         VRCAvatarDescriptor FindAvatarByName(string avatarName);
@@ -582,8 +584,16 @@ namespace ASMLite.Tests.Editor
             return SceneManager.GetActiveScene().path ?? string.Empty;
         }
 
+        public bool AdmitSetupFixtureRecovery(out string detail)
+        {
+            return ASMLiteSmokeSetupFixtureService.CheckRecoveryAdmission(out detail);
+        }
+
         public void OpenScene(string scenePath)
         {
+            if (!_fixtureService.AssertCleanBaseline(out string detail))
+                throw new InvalidOperationException(detail);
+            ASMLiteSmokeSetupFixtureService.RequireSafeSceneReplacement();
             EditorSceneManager.OpenScene(scenePath);
         }
 
@@ -868,6 +878,9 @@ namespace ASMLite.Tests.Editor
                     case "add-prefab":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.AddPrefabForAutomation();
                         detail = "ASM-Lite prefab added.";
                         return true;
@@ -875,6 +888,9 @@ namespace ASMLite.Tests.Editor
                     case "rebuild":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.RebuildForAutomation();
                         detail = "Rebuild completed.";
                         return true;
@@ -882,6 +898,9 @@ namespace ASMLite.Tests.Editor
                     case "vendorize":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.VendorizeForAutomation();
                         detail = "Vendorize completed.";
                         return true;
@@ -889,6 +908,9 @@ namespace ASMLite.Tests.Editor
                     case "detach":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.DetachForAutomation();
                         detail = "Detach completed.";
                         return true;
@@ -896,6 +918,9 @@ namespace ASMLite.Tests.Editor
                     case "lifecycle-hygiene-cleanup":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.ReturnToPackageManagedForAutomation();
                         detail = "Hygiene cleanup completed: known ASM-Lite lifecycle state returned to package-managed baseline.";
                         return true;
@@ -903,6 +928,9 @@ namespace ASMLite.Tests.Editor
                     case "return-to-package-managed":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.ReturnToPackageManagedForAutomation();
                         detail = "Return-to-package-managed completed.";
                         return true;
@@ -1025,7 +1053,6 @@ namespace ASMLite.Tests.Editor
             var details = new List<string>();
 
             CloseAutomationWindowIfOpen();
-            Selection.activeObject = null;
             if (_fixtureService.Reset(out string resetDetail))
                 details.Add(resetDetail);
             else
@@ -1681,10 +1708,12 @@ namespace ASMLite.Tests.Editor
                 if (!TryAssertAv3SaveLoadGeneratedCoverage(savedParameters, out detail))
                     return false;
 
-                var unsavedParameters = SelectAv3SaveLoadHarnessParameters(avatar.expressionParameters, saved: false, maxCount: 3);
+                // This suite disables exclusions and backs up all eligible parameters.
+                // Unsaved-preservation belongs to the separate fixture that explicitly excludes them.
+                ASMLiteAv3RuntimeBridge.EnsureEmulatorControlObject();
                 var harness = new ASMLiteAv3SaveLoadHarness(
                     savedParameters.Select(ToAv3SaveLoadDescriptor).ToArray(),
-                    unsavedParameters.Select(ToAv3SaveLoadDescriptor).ToArray());
+                    Array.Empty<ASMLiteAv3ParameterDescriptor>());
 
                 _av3SaveLoadHarnessEnumerator = new ASMLiteSmokeCoroutineDriver(
                     harness.RunCoreInvariant(avatar.gameObject, 0xA5A50014u));
@@ -1692,7 +1721,7 @@ namespace ASMLite.Tests.Editor
                 _av3SaveLoadHarnessHasResult = false;
                 _av3SaveLoadHarnessSucceeded = false;
                 _av3SaveLoadHarnessAvatarName = normalizedAvatarName;
-                _av3SaveLoadHarnessDetail = $"AV3 save/load harness started for avatar '{normalizedAvatarName}' savedSubset=[{string.Join(", ", savedParameters.Select(parameter => parameter.name))}] unsavedSubset=[{string.Join(", ", unsavedParameters.Select(parameter => parameter.name))}] animatorDrivenExcluded=[{string.Join(", ", excludedAnimatorDrivenParameters)}].";
+                _av3SaveLoadHarnessDetail = $"AV3 save/load harness started for avatar '{normalizedAvatarName}' savedSubset=[{string.Join(", ", savedParameters.Select(parameter => parameter.name))}] unsavedSubset=[] (no exclusions configured) animatorDrivenExcluded=[{string.Join(", ", excludedAnimatorDrivenParameters)}].";
                 _av3SaveLoadHarnessStackTrace = string.Empty;
             }
 
@@ -1977,12 +2006,6 @@ namespace ASMLite.Tests.Editor
             foreach (var driver in (stateMachine.behaviours ?? Array.Empty<StateMachineBehaviour>()).OfType<VRCAvatarParameterDriver>())
                 CollectDrivenParameterNames(driver, targetNames, drivenNames);
 
-            foreach (var transition in stateMachine.anyStateTransitions ?? Array.Empty<AnimatorStateTransition>())
-                CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
-            foreach (var transition in stateMachine.entryTransitions ?? Array.Empty<AnimatorTransition>())
-                CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
             foreach (var childState in stateMachine.states ?? Array.Empty<ChildAnimatorState>())
             {
                 var state = childState.state;
@@ -1991,54 +2014,10 @@ namespace ASMLite.Tests.Editor
 
                 foreach (var driver in (state.behaviours ?? Array.Empty<StateMachineBehaviour>()).OfType<VRCAvatarParameterDriver>())
                     CollectDrivenParameterNames(driver, targetNames, drivenNames);
-
-                foreach (var transition in state.transitions ?? Array.Empty<AnimatorStateTransition>())
-                    CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
-                CollectMotionParameterNames(state.motion, targetNames, drivenNames);
             }
 
             foreach (var childStateMachine in stateMachine.stateMachines ?? Array.Empty<ChildAnimatorStateMachine>())
                 CollectExternallyAnimatorDrivenParameterNames(childStateMachine.stateMachine, targetNames, drivenNames);
-        }
-
-        private static void CollectTransitionConditionParameterNames(
-            AnimatorTransitionBase transition,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (transition == null || targetNames == null || drivenNames == null)
-                return;
-
-            foreach (var condition in transition.conditions ?? Array.Empty<AnimatorCondition>())
-            {
-                if (!string.IsNullOrWhiteSpace(condition.parameter) && targetNames.Contains(condition.parameter))
-                    drivenNames.Add(condition.parameter);
-            }
-        }
-
-        private static void CollectMotionParameterNames(
-            Motion motion,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (motion == null || targetNames == null || drivenNames == null)
-                return;
-
-            if (!(motion is BlendTree blendTree))
-                return;
-
-            if (!string.IsNullOrWhiteSpace(blendTree.blendParameter) && targetNames.Contains(blendTree.blendParameter))
-                drivenNames.Add(blendTree.blendParameter);
-            if (!string.IsNullOrWhiteSpace(blendTree.blendParameterY) && targetNames.Contains(blendTree.blendParameterY))
-                drivenNames.Add(blendTree.blendParameterY);
-
-            foreach (var child in blendTree.children)
-            {
-                if (!string.IsNullOrWhiteSpace(child.directBlendParameter) && targetNames.Contains(child.directBlendParameter))
-                    drivenNames.Add(child.directBlendParameter);
-                CollectMotionParameterNames(child.motion, targetNames, drivenNames);
-            }
         }
 
         private static void CollectDrivenParameterNames(
@@ -2058,8 +2037,17 @@ namespace ASMLite.Tests.Editor
 
         private static bool IsAsmLiteGeneratedAnimatorLayerName(string layerName)
         {
-            return !string.IsNullOrWhiteSpace(layerName)
-                && layerName.StartsWith("ASMLite_", StringComparison.Ordinal);
+            if (string.IsNullOrWhiteSpace(layerName))
+                return false;
+            if (layerName.StartsWith("ASMLite_", StringComparison.Ordinal))
+                return true;
+
+            // VRCFury prefixes merged layer names with their numeric owner ID.
+            const string prefix = "[VF";
+            int end = layerName.IndexOf("] ASMLite_", StringComparison.Ordinal);
+            return end > prefix.Length
+                && layerName.StartsWith(prefix, StringComparison.Ordinal)
+                && layerName.Substring(prefix.Length, end - prefix.Length).All(char.IsDigit);
         }
 
         private static bool IsSupportedAv3SaveLoadHarnessParameter(VRCExpressionParameters.Parameter parameter)
@@ -2582,22 +2570,39 @@ namespace ASMLite.Tests.Editor
 
         public void ExitEditorWithoutSaving(int exitCode)
         {
-            try
-            {
-                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
-            }
-            catch (Exception exception)
-            {
-                Debug.LogWarning($"ASM-Lite smoke host could not discard open scenes before exit: {exception.Message}");
-            }
-
+            if (!_fixtureService.AssertCleanBaseline(out string detail))
+                throw new InvalidOperationException(detail);
+            ASMLiteSmokeSetupFixtureService.RequireSafeSceneReplacement();
             EditorApplication.Exit(exitCode);
         }
     }
 
+    [InitializeOnLoad]
     internal static class ASMLiteSmokeOverlayHost
     {
         private static ASMLiteSmokeOverlayHostRunner s_activeRunner;
+        private static readonly ConditionalWeakTable<ASMLiteWindow, ASMLiteSmokePresentation> s_presentations
+            = new ConditionalWeakTable<ASMLiteWindow, ASMLiteSmokePresentation>();
+
+        static ASMLiteSmokeOverlayHost()
+        {
+            ASMLiteWindow.SmokePresentationFactory = window =>
+            {
+                var presentation = s_presentations.GetValue(window, owner => new ASMLiteSmokePresentation(owner));
+                return presentation.CreateCallbacks(() =>
+                {
+                    presentation.Dispose();
+                    s_presentations.Remove(window);
+                });
+            };
+        }
+
+        internal static ASMLiteSmokePresentation GetPresentation(ASMLiteWindow window)
+        {
+            if (s_presentations.TryGetValue(window, out var presentation))
+                return presentation;
+            throw new InvalidOperationException("This window has no active smoke presentation.");
+        }
 
         public static void RunFromCommandLine()
         {
@@ -2751,6 +2756,8 @@ namespace ASMLite.Tests.Editor
 
             try
             {
+                if (!_runtime.AdmitSetupFixtureRecovery(out string admissionDetail))
+                    throw new InvalidOperationException(admissionDetail);
                 _runtime.CloseAutomationWindowIfOpen();
                 _runtime.StartConsoleErrorCapture();
 

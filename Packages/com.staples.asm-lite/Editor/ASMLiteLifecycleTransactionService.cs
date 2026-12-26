@@ -17,6 +17,28 @@ namespace ASMLite.Editor
         DuringVendorizeDetachVerify = 7,
         DuringDetachedRecoveryVerify = 8,
         BeforeDetachedRecoveryRoutingFinalize = 9,
+        ThrowAfterDetachExecute = 10,
+    }
+
+    // Build success and transaction completion differ when staging or restoration fails.
+    internal readonly struct ASMLiteRebuildResult
+    {
+        internal ASMLiteRebuildResult(
+            bool completed,
+            int discoveredParamCount,
+            ASMLiteBuilder.RebuildMigrationReport migrationReport,
+            Exception exception = null)
+        {
+            Completed = completed;
+            DiscoveredParamCount = discoveredParamCount;
+            MigrationReport = migrationReport;
+            Exception = exception;
+        }
+
+        internal bool Completed { get; }
+        internal int DiscoveredParamCount { get; }
+        internal ASMLiteBuilder.RebuildMigrationReport MigrationReport { get; }
+        internal Exception Exception { get; }
     }
 
     internal static class ASMLiteLifecycleTransactionService
@@ -28,6 +50,364 @@ namespace ASMLite.Editor
             var previous = s_testFailurePoint;
             s_testFailurePoint = failurePoint;
             return new ScopedFailurePoint(() => s_testFailurePoint = previous);
+        }
+
+        internal static ASMLiteRebuildResult ExecuteRebuild(
+            ASMLiteComponent component,
+            VRCAvatarDescriptor avatar,
+            bool stagePackageManagedGeneratedAssets = true)
+        {
+            int discoveredParamCount = -1;
+            ASMLiteBuilder.RebuildMigrationReport migrationReport = default;
+            if (component == null)
+                return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport);
+
+            try
+            {
+                var rebuildAvatar = ResolveRebuildAvatar(component, avatar);
+                var budget = ASMLiteBuilder.CalculateParameterBudget(rebuildAvatar,
+                    ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component)).ToDiagnostic();
+                if (!budget.Success)
+                {
+                    Debug.LogError(budget.ToLogString());
+                    return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport);
+                }
+                bool wasUsingVendorizedGeneratedAssets = component.useVendorizedGeneratedAssets;
+                var originalComponentState = CaptureComponentVendorizedState(component);
+                bool shouldIsolateGeneratedOutputs = wasUsingVendorizedGeneratedAssets || stagePackageManagedGeneratedAssets;
+                if (stagePackageManagedGeneratedAssets
+                    && !wasUsingVendorizedGeneratedAssets
+                    && !TryValidatePackageManagedRebuildAvatar(rebuildAvatar, out string packageManagedValidationFailure))
+                {
+                    Debug.LogWarning("[ASM-Lite] Package-managed rebuild aborted because avatar descriptor generated-asset references could not be safely retargeted. " + packageManagedValidationFailure);
+                    return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport);
+                }
+
+                ASMLitePackageGeneratedOutputSnapshot packageOutputSnapshot = shouldIsolateGeneratedOutputs
+                    ? ASMLitePackageGeneratedOutputSnapshot.Capture()
+                    : null;
+                using var descriptorRollback = ASMLiteDirectDeliveryRollbackSnapshot.Capture(rebuildAvatar);
+                ASMLiteGeneratedAssetMirrorResult retainedWorkingGraph = null;
+                ASMLiteGeneratedAssetMirrorResult stagedMirror = null;
+                var initialReferenceCapture = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(
+                    component, "Rebuild rollback baseline", out var initialReferences);
+                ASMLiteFullControllerReferenceSnapshot previousWorkingReferences = default;
+                bool rebuildCompleted = false;
+                bool rebuildAbortedBeforeBuild = false;
+                Exception rebuildException = null;
+                Exception packageOutputRestoreException = null;
+                try
+                {
+                    // Cleanup/build may mutate descriptor assets. Keep the previous mirror
+                    // untouched until staging has secured its rollback copy.
+                    if (wasUsingVendorizedGeneratedAssets)
+                    {
+                        var detachResult = ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToPackageManaged(
+                            rebuildAvatar, component.vendorizedGeneratedAssetsPath);
+                        if (!detachResult.Success)
+                            throw new InvalidOperationException(detachResult.ToLogString());
+                    }
+
+                    // Rebuild-prep contract for the reverted VF delivery path:
+                    // 1) collapse duplicate stale VF.Model.VRCFury components, preserving one;
+                    // 2) strip only direct-injection-era descriptor remnants (ASMLite_ namespace)
+                    //    so rebuild input reflects generated assets + VF wiring only.
+                    migrationReport = ASMLiteBuilder.PrepareRevertedDeliveryRebuild(component);
+
+                    if (!TryRefreshLiveInstallPathPrefix(component, "Bake"))
+                    {
+                        Debug.LogError("[ASM-Lite] Bake aborted before asset rebuild because live FullController menu prefix refresh failed.");
+                        rebuildAbortedBeforeBuild = true;
+                    }
+                    else
+                    {
+                        var buildResult = ASMLiteGeneratedAssetBuildTransaction.Execute(component,
+                            shouldIsolateGeneratedOutputs ? (Action<ASMLiteGeneratedAssetMirrorResult, ASMLiteFullControllerReferenceSnapshot>)((graph, references) =>
+                            {
+                                retainedWorkingGraph = graph;
+                                previousWorkingReferences = initialReferenceCapture.Success ? initialReferences : references;
+                            }) : null);
+                        if (!buildResult.Success)
+                        {
+                            Debug.LogError(buildResult.Diagnostic.ToLogString());
+                        }
+                        else
+                        {
+                            discoveredParamCount = buildResult.DiscoveredParamCount;
+
+                            if (!shouldIsolateGeneratedOutputs)
+                            {
+                                rebuildCompleted = true;
+                            }
+                            else
+                            {
+                                if (TryStageRebuildGeneratedAssetsToAvatarLocal(
+                                    component,
+                                    rebuildAvatar,
+                                    out stagedMirror))
+                                {
+                                    // Exercise the existing pre-finalize seam without releasing either backup.
+                                    ASMLiteGeneratedAssetMirrorService.ThrowBeforeFinalizeForTesting(stagedMirror.TargetPath);
+                                    ApplyComponentVendorizedState(component, true, stagedMirror.TargetPath);
+                                    if (!ASMLiteLifecycleVerification.VerifyAttachedVendorizeState(component, rebuildAvatar,
+                                        stagedMirror.TargetPath, out string message, out string context))
+                                        throw new InvalidOperationException(message + " Context: '" + context + "'.");
+                                    rebuildCompleted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    rebuildException = ex;
+                }
+                finally
+                {
+                    if (packageOutputSnapshot != null)
+                    {
+                        try
+                        {
+                            packageOutputSnapshot.Restore();
+                        }
+                        catch (Exception ex)
+                        {
+                            packageOutputRestoreException = ex;
+                        }
+                    }
+                }
+
+                if (rebuildCompleted && packageOutputRestoreException == null)
+                {
+                    try
+                    {
+                        // Reimporting protected package assets must not invalidate the selected graph.
+                        if (stagedMirror != null && !ASMLiteLifecycleVerification.VerifyAttachedVendorizeState(
+                            component, rebuildAvatar, stagedMirror.TargetPath, out string message, out string context))
+                            throw new InvalidOperationException(message + " Context: '" + context + "'.");
+                        AssetDatabase.Refresh();
+                    }
+                    catch (Exception ex)
+                    {
+                        rebuildCompleted = false;
+                        rebuildException = ex;
+                    }
+                }
+
+                if (!rebuildCompleted || packageOutputRestoreException != null)
+                {
+                    rebuildCompleted = false;
+                    try
+                    {
+                        if (stagedMirror != null && stagedMirror.Success)
+                        {
+                            // Unbind replacement descriptor identities before removing the replacement.
+                            var descriptorRestore = ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToPackageManaged(
+                                rebuildAvatar, stagedMirror.TargetPath);
+                            if (!descriptorRestore.Success)
+                                Debug.LogError(descriptorRestore.ToLogString());
+                            var mirrorRollback = ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(stagedMirror);
+                            if (!mirrorRollback.Success)
+                            {
+                                Debug.LogError(mirrorRollback.ToLogString());
+                                rebuildException = new InvalidOperationException(mirrorRollback.ToLogString(), rebuildException);
+                            }
+                        }
+                        if (retainedWorkingGraph != null)
+                        {
+                            var graphRollback = ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(retainedWorkingGraph);
+                            if (!graphRollback.Success)
+                                rebuildException = new InvalidOperationException(graphRollback.ToLogString(), rebuildException);
+                        }
+
+                        ApplyComponentVendorizedState(component, originalComponentState.UseVendorizedGeneratedAssets,
+                            originalComponentState.VendorizedGeneratedAssetsPath);
+                        if (!descriptorRollback.TryRestore(rebuildAvatar, out string context, out string remediation))
+                            rebuildException = new InvalidOperationException("Rebuild descriptor rollback failed at '" + context + "': " + remediation, rebuildException);
+                        if (retainedWorkingGraph != null || initialReferenceCapture.Success)
+                        {
+                            var liveRestore = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(
+                                component, retainedWorkingGraph != null ? previousWorkingReferences : initialReferences,
+                                "Rebuild working-graph rollback");
+                            if (!liveRestore.Success)
+                                rebuildException = new InvalidOperationException(liveRestore.ToLogString(), rebuildException);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        rebuildException = new InvalidOperationException("Rebuild rollback threw an exception: " + ex.Message, rebuildException);
+                    }
+                    finally
+                    {
+                        // Component, descriptor and live restoration save assets. Protected bytes go last.
+                        try
+                        {
+                            packageOutputSnapshot?.Restore();
+                        }
+                        catch (Exception ex)
+                        {
+                            packageOutputRestoreException = ex;
+                        }
+                    }
+                }
+
+                if (packageOutputRestoreException != null)
+                {
+                    string rollbackDetail = rebuildException == null ? string.Empty : " Rollback detail: " + rebuildException.Message;
+                    Debug.LogError($"[ASM-Lite] Failed to restore package generated outputs after rebuild. Context: '{ASMLiteAssetPaths.GeneratedDir}; {ASMLiteAssetPaths.Prefab}'. Remediation: Restore the protected package generated outputs before rebuilding again.{rollbackDetail} {packageOutputRestoreException.Message}");
+                    return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport);
+                }
+
+                if (rebuildException != null)
+                {
+                    return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport, rebuildException);
+                }
+
+                if (rebuildAbortedBeforeBuild || !rebuildCompleted)
+                    return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport);
+
+                // Commit is complete. Cleanup can retain recovery material, but cannot undo this graph.
+                CleanupCommittedGeneratedGraph(stagedMirror);
+                CleanupCommittedGeneratedGraph(retainedWorkingGraph);
+                if (stagedMirror != null)
+                    Debug.Log(wasUsingVendorizedGeneratedAssets
+                        ? $"[ASM-Lite] Vendorized payload sync complete at '{stagedMirror.TargetPath}'."
+                        : $"[ASM-Lite] Package-managed rebuild staged generated assets at '{stagedMirror.TargetPath}' and restored package templates.");
+                return new ASMLiteRebuildResult(true, discoveredParamCount, migrationReport);
+            }
+            catch (Exception ex)
+            {
+                return new ASMLiteRebuildResult(false, discoveredParamCount, migrationReport, ex);
+            }
+        }
+
+        private static VRCAvatarDescriptor ResolveRebuildAvatar(ASMLiteComponent component, VRCAvatarDescriptor selectedAvatar)
+        {
+            if (selectedAvatar != null)
+                return selectedAvatar;
+
+            return component != null
+                ? component.GetComponentInParent<VRCAvatarDescriptor>(includeInactive: true)
+                : null;
+        }
+
+        private static bool TryValidatePackageManagedRebuildAvatar(VRCAvatarDescriptor avatar, out string failureMessage)
+        {
+            if (avatar == null)
+            {
+                failureMessage = "No VRCAvatarDescriptor was available for avatar-local generated-asset staging.";
+                return false;
+            }
+
+            if (avatar.baseAnimationLayers == null)
+            {
+                failureMessage = "The avatar descriptor base animation layers array was null.";
+                return false;
+            }
+
+            failureMessage = string.Empty;
+            return true;
+        }
+
+        private static bool TryStageRebuildGeneratedAssetsToAvatarLocal(
+            ASMLiteComponent component,
+            VRCAvatarDescriptor avatar,
+            out ASMLiteGeneratedAssetMirrorResult mirrorResult)
+        {
+            mirrorResult = null;
+            if (component == null)
+            {
+                Debug.LogError("[ASM-Lite] Rebuild generated-asset staging failed because the ASM-Lite component was null.");
+                return false;
+            }
+
+            if (avatar == null)
+            {
+                Debug.LogError("[ASM-Lite] Rebuild generated-asset staging failed because the avatar descriptor was null.");
+                return false;
+            }
+
+            mirrorResult = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(avatar, ASMLiteAssetPaths.ResolveGeneratedDirectory(component));
+            if (!mirrorResult.Success)
+            {
+                Debug.LogError(mirrorResult.ToLogString());
+                return false;
+            }
+
+            var descriptorResult = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssetsToVendorized(avatar, mirrorResult.TargetPath);
+            if (!descriptorResult.Success)
+            {
+                Debug.LogError(descriptorResult.ToLogString());
+                return false;
+            }
+
+            return TryRetargetLiveFullControllerGeneratedAssets(component, mirrorResult.TargetPath);
+        }
+
+        private static void CleanupCommittedGeneratedGraph(ASMLiteGeneratedAssetMirrorResult graph, string operation = "Rebuild")
+        {
+            if (graph == null)
+                return;
+
+            try
+            {
+                var cleanup = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedMirror(graph);
+                if (!cleanup.Success)
+                    Debug.LogWarning($"[ASM-Lite] {operation} committed; recovery backup cleanup incomplete at '{graph.BackupPath}'. {cleanup.ToLogString()}"
+                        + (System.IO.Directory.Exists(graph.BackupPath) ? " Recovery backup retained." : " No backup remains at that path."));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[ASM-Lite] {operation} committed; recovery backup cleanup incomplete at '{graph.BackupPath}'. {ex.Message}"
+                    + (System.IO.Directory.Exists(graph.BackupPath) ? " Recovery backup retained." : " No backup remains at that path."));
+            }
+        }
+
+        internal static bool TryRefreshLiveInstallPathPrefix(ASMLiteComponent component, string contextLabel)
+        {
+            if (component == null)
+            {
+                Debug.LogError($"[ASM-Lite] {contextLabel}: Cannot refresh install-path routing because the ASM-Lite component was null.");
+                return false;
+            }
+
+            if (!ASMLiteFullControllerWiring.HasLiveVrcFuryComponent(component))
+            {
+                bool repaired = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiring(
+                    component.gameObject,
+                    component,
+                    contextLabel + " Auto-Heal");
+                if (!repaired || !ASMLiteFullControllerWiring.HasLiveVrcFuryComponent(component))
+                {
+                    Debug.LogError($"[ASM-Lite] {contextLabel}: Expected VF.Model.VRCFury component was not found on '{component.gameObject.name}'.");
+                    return false;
+                }
+
+                Debug.LogWarning($"[ASM-Lite] {contextLabel}: VF.Model.VRCFury component was missing on '{component.gameObject.name}'. Live FullController wiring was repaired automatically.");
+            }
+
+            if (!ASMLiteBuilder.TrySyncInstallPathRouting(component))
+            {
+                Debug.LogError($"[ASM-Lite] {contextLabel}: Failed to refresh install-path routing on '{component.gameObject.name}'.");
+                return false;
+            }
+
+            var effectivePrefix = ASMLiteFullControllerInstallPathHelper.ResolveEffectivePrefix(component);
+            if (string.IsNullOrEmpty(effectivePrefix))
+                Debug.Log($"[ASM-Lite] {contextLabel}: refreshed install-path routing to root on '{component.gameObject.name}'.");
+            else
+                Debug.Log($"[ASM-Lite] {contextLabel}: refreshed install-path routing to '{effectivePrefix}' on '{component.gameObject.name}'.");
+
+            return true;
+        }
+
+        internal static bool TryRetargetLiveFullControllerGeneratedAssets(ASMLiteComponent component, string generatedDir)
+        {
+            var result = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, generatedDir, "Retarget Generated Assets");
+            if (!result.Success)
+                Debug.LogError(result.ToLogString());
+
+            return result.Success;
         }
 
         internal static ASMLiteLifecycleTransactionResult ExecuteAttachedVendorize(ASMLiteComponent component, VRCAvatarDescriptor avatar)
@@ -67,6 +447,98 @@ namespace ASMLite.Editor
             ASMLiteGeneratedAssetMirrorResult mirrorResult = null;
             int discoveredParamCount = -1;
             ASMLitePackageGeneratedOutputSnapshot packageOutputSnapshot = null;
+            ASMLiteGeneratedAssetMirrorResult retainedWorkingGraph = null;
+            ASMLiteFullControllerReferenceSnapshot previousWorkingReferences = default;
+            using var descriptorBaseline = ASMLiteDirectDeliveryRollbackSnapshot.Capture(avatar);
+            var initialReferenceCapture = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(
+                component, "Vendorize rollback baseline", out var initialReferences);
+
+            ASMLiteLifecycleTransactionResult Complete(
+                ASMLitePackageGeneratedOutputSnapshot snapshot,
+                ASMLiteLifecycleTransactionResult result,
+                ASMLiteComponent currentComponent,
+                VRCAvatarDescriptor currentAvatar)
+            {
+                bool completing = result.Success;
+                result = CompleteAttachedVendorizeWithPackageOutputRestore(snapshot, result, currentComponent, currentAvatar);
+                if (completing)
+                {
+                    if (result.Success)
+                    {
+                        // Package reimport must not invalidate the selected graph. Both backups still exist.
+                        if (!ASMLiteLifecycleVerification.VerifyAttachedVendorizeState(currentComponent, currentAvatar,
+                            mirrorResult.TargetPath, out string message, out string context))
+                            throw new InvalidOperationException(message + " Context: '" + context + "'.");
+
+                        // Commit is complete. No more package restoration or rollback after backup retirement.
+                        CleanupCommittedGeneratedGraph(mirrorResult, "Attached vendorize");
+                        CleanupCommittedGeneratedGraph(retainedWorkingGraph, "Attached vendorize");
+                        retainedWorkingGraph = null;
+                        return result;
+                    }
+
+                    result = FailAttachedVendorizeAndRollback(
+                        currentComponent, currentAvatar, beforeState, originalComponentState, mirrorResult,
+                        result.Message, result.ContextPath, result.Remediation, result.FailedStage,
+                        discoveredParamCount, result.Diagnostic);
+                }
+                if (retainedWorkingGraph == null)
+                {
+                    if (!result.Success && initialReferenceCapture.Success)
+                    {
+                        bool descriptorRestored = descriptorBaseline.TryRestore(currentAvatar, out string context, out string remediation);
+                        var liveRestore = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(
+                            currentComponent, initialReferences, "Vendorize pre-retention rollback");
+                        if (!descriptorRestored || !liveRestore.Success)
+                            result = ASMLiteLifecycleTransactionResult.Fail(
+                                ASMLiteLifecycleOperation.AttachedVendorize, ASMLiteLifecycleTransactionStage.Rollback,
+                                beforeState, ResolveToolState(currentAvatar, currentComponent), ResolveToolState(currentAvatar, currentComponent),
+                                rollbackAttempted: true, rollbackSucceeded: false,
+                                contextPath: descriptorRestored ? liveRestore.ContextPath : context,
+                                remediation: descriptorRestored ? liveRestore.Remediation : remediation,
+                                message: "[ASM-Lite] Vendorize pre-retention reference rollback failed.",
+                                discoveredParamCount: discoveredParamCount);
+                        result = CompleteAttachedVendorizeWithPackageOutputRestore(snapshot, result, currentComponent, currentAvatar);
+                    }
+                    return result;
+                }
+
+                var graph = retainedWorkingGraph;
+                var graphResult = ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(graph);
+                retainedWorkingGraph = null;
+                if (!graphResult.Success)
+                    return CompleteAttachedVendorizeWithPackageOutputRestore(snapshot, ASMLiteLifecycleTransactionResult.Fail(
+                        ASMLiteLifecycleOperation.AttachedVendorize, ASMLiteLifecycleTransactionStage.Rollback,
+                        beforeState, ResolveToolState(currentAvatar, currentComponent), ResolveToolState(currentAvatar, currentComponent),
+                        rollbackAttempted: true, rollbackSucceeded: false,
+                        contextPath: graph.BackupPath + (mirrorResult != null && !string.IsNullOrEmpty(mirrorResult.BackupPath)
+                            && AssetDatabase.IsValidFolder(mirrorResult.BackupPath)
+                            ? "; " + mirrorResult.BackupPath : string.Empty), remediation: graphResult.Remediation,
+                        message: graphResult.Message,
+                        diagnostic: BuildRollbackDiagnostic(result.Diagnostic,
+                            ASMLiteBuildDiagnosticResult.Fail(string.Empty, graph.BackupPath, graphResult.Remediation, graphResult.Message), false),
+                        mirrorResult: graphResult, discoveredParamCount: discoveredParamCount), currentComponent, currentAvatar);
+
+                if (!result.Success)
+                {
+                    bool descriptorRestored = descriptorBaseline.TryRestore(currentAvatar, out string context, out string remediation);
+                    var liveRestore = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(
+                        currentComponent, previousWorkingReferences,
+                        "Vendorize working-graph rollback");
+                    if (!descriptorRestored || !liveRestore.Success)
+                        result = ASMLiteLifecycleTransactionResult.Fail(
+                            ASMLiteLifecycleOperation.AttachedVendorize, ASMLiteLifecycleTransactionStage.Rollback,
+                            beforeState, ResolveToolState(currentAvatar, currentComponent), ResolveToolState(currentAvatar, currentComponent),
+                            rollbackAttempted: true, rollbackSucceeded: false,
+                            contextPath: descriptorRestored ? liveRestore.ContextPath : context,
+                            remediation: descriptorRestored ? liveRestore.Remediation : remediation,
+                            message: "[ASM-Lite] Vendorize working-graph reference rollback failed.",
+                            mirrorResult: graphResult, discoveredParamCount: discoveredParamCount);
+                    // Live restoration saves assets. Restore protected package bytes last.
+                    result = CompleteAttachedVendorizeWithPackageOutputRestore(snapshot, result, currentComponent, currentAvatar);
+                }
+                return result;
+            }
 
             if (!TryRefreshLiveInstallPathRouting(component, "Vendorize Transaction", out string installPathFailure))
             {
@@ -83,202 +555,214 @@ namespace ASMLite.Editor
                     message: installPathFailure);
             }
 
-            packageOutputSnapshot = ASMLitePackageGeneratedOutputSnapshot.Capture();
-            var buildResult = ASMLiteGeneratedAssetBuildTransaction.Execute(component);
-            discoveredParamCount = buildResult.DiscoveredParamCount;
-            if (!buildResult.Success)
+            try
             {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    ASMLiteLifecycleTransactionResult.Fail(
-                    operation: ASMLiteLifecycleOperation.AttachedVendorize,
-                    failedStage: ASMLiteLifecycleTransactionStage.Preflight,
-                    beforeState: beforeState,
-                    afterState: ResolveToolState(avatar, component),
-                    rollbackState: ResolveToolState(avatar, component),
-                    rollbackAttempted: false,
-                    rollbackSucceeded: false,
-                    contextPath: string.IsNullOrWhiteSpace(buildResult.ContextPath) ? ASMLiteAssetPaths.GeneratedDir : buildResult.ContextPath,
-                    remediation: string.IsNullOrWhiteSpace(buildResult.Remediation) ? "Fix the build diagnostic before retrying attached vendorize." : buildResult.Remediation,
-                    message: string.IsNullOrWhiteSpace(buildResult.Message) ? "[ASM-Lite] Attached vendorize transaction failed because Build() did not succeed." : buildResult.Message,
-                    diagnostic: buildResult.Diagnostic,
-                    discoveredParamCount: discoveredParamCount),
-                    component,
-                    avatar);
-            }
-
-            mirrorResult = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(avatar);
-            if (!mirrorResult.Success)
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    ASMLiteLifecycleTransactionResult.Fail(
+                packageOutputSnapshot = ASMLitePackageGeneratedOutputSnapshot.Capture();
+                var buildResult = ASMLiteGeneratedAssetBuildTransaction.Execute(component, (graph, references) =>
+                {
+                    retainedWorkingGraph = graph;
+                    previousWorkingReferences = initialReferenceCapture.Success ? initialReferences : references;
+                });
+                discoveredParamCount = buildResult.DiscoveredParamCount;
+                if (!buildResult.Success)
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        ASMLiteLifecycleTransactionResult.Fail(
                         operation: ASMLiteLifecycleOperation.AttachedVendorize,
-                        failedStage: MapMirrorStage(mirrorResult.FailedStage),
+                        failedStage: ASMLiteLifecycleTransactionStage.Preflight,
                         beforeState: beforeState,
                         afterState: ResolveToolState(avatar, component),
                         rollbackState: ResolveToolState(avatar, component),
-                        rollbackAttempted: mirrorResult.RollbackAttempted,
-                        rollbackSucceeded: mirrorResult.RollbackSucceeded,
-                        contextPath: mirrorResult.ContextPath,
-                        remediation: mirrorResult.Remediation,
-                        message: mirrorResult.Message,
-                        mirrorResult: mirrorResult,
+                        rollbackAttempted: false,
+                        rollbackSucceeded: false,
+                        contextPath: string.IsNullOrWhiteSpace(buildResult.ContextPath) ? ASMLiteAssetPaths.GeneratedDir : buildResult.ContextPath,
+                        remediation: string.IsNullOrWhiteSpace(buildResult.Remediation) ? "Fix the build diagnostic before retrying attached vendorize." : buildResult.Remediation,
+                        message: string.IsNullOrWhiteSpace(buildResult.Message) ? "[ASM-Lite] Attached vendorize transaction failed because Build() did not succeed." : buildResult.Message,
+                        diagnostic: buildResult.Diagnostic,
                         discoveredParamCount: discoveredParamCount),
-                    component,
-                    avatar);
-            }
+                        component,
+                        avatar);
+                }
 
-            var descriptorResult = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssetsToVendorized(avatar, mirrorResult.TargetPath);
-            if (!descriptorResult.Success)
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
+                mirrorResult = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(avatar, ASMLiteAssetPaths.ResolveGeneratedDirectory(component));
+                if (!mirrorResult.Success)
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        ASMLiteLifecycleTransactionResult.Fail(
+                            operation: ASMLiteLifecycleOperation.AttachedVendorize,
+                            failedStage: MapMirrorStage(mirrorResult.FailedStage),
+                            beforeState: beforeState,
+                            afterState: ResolveToolState(avatar, component),
+                            rollbackState: ResolveToolState(avatar, component),
+                            rollbackAttempted: mirrorResult.RollbackAttempted,
+                            rollbackSucceeded: mirrorResult.RollbackSucceeded,
+                            contextPath: mirrorResult.ContextPath,
+                            remediation: mirrorResult.Remediation,
+                            message: mirrorResult.Message,
+                            mirrorResult: mirrorResult,
+                            discoveredParamCount: discoveredParamCount),
+                        component,
+                        avatar);
+                }
+
+                var descriptorResult = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssetsToVendorized(avatar, mirrorResult.TargetPath);
+                if (!descriptorResult.Success)
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        FailAttachedVendorizeAndRollback(
+                        component,
+                        avatar,
+                        beforeState,
+                        originalComponentState,
+                        mirrorResult,
+                        descriptorResult.Message,
+                        descriptorResult.ContextPath,
+                        descriptorResult.Remediation,
+                        ASMLiteLifecycleTransactionStage.Execute,
+                        discoveredParamCount,
+                        diagnostic: null,
+                        mirrorDetail: descriptorResult),
+                        component,
+                        avatar);
+                }
+
+                if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.AfterDescriptorRetarget))
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        FailAttachedVendorizeAndRollback(
+                        component,
+                        avatar,
+                        beforeState,
+                        originalComponentState,
+                        mirrorResult,
+                        "[ASM-Lite] Injected attached-vendorize failure after descriptor references were retargeted to the staged mirror.",
+                        mirrorResult.TargetPath,
+                        "Disable the descriptor-retarget failure injection after validating rollback behavior.",
+                        ASMLiteLifecycleTransactionStage.Execute,
+                        discoveredParamCount,
+                        diagnostic: null,
+                        mirrorDetail: descriptorResult),
+                        component,
+                        avatar);
+                }
+
+                var liveRetargetResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, mirrorResult.TargetPath, "Vendorize Transaction Live Retarget");
+                if (!liveRetargetResult.Success)
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        FailAttachedVendorizeAndRollback(
+                        component,
+                        avatar,
+                        beforeState,
+                        originalComponentState,
+                        mirrorResult,
+                        liveRetargetResult.Message,
+                        liveRetargetResult.ContextPath,
+                        liveRetargetResult.Remediation,
+                        ASMLiteLifecycleTransactionStage.Execute,
+                        discoveredParamCount,
+                        diagnostic: liveRetargetResult),
+                        component,
+                        avatar);
+                }
+
+                if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.AfterLiveFullControllerRetarget))
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        FailAttachedVendorizeAndRollback(
+                        component,
+                        avatar,
+                        beforeState,
+                        originalComponentState,
+                        mirrorResult,
+                        "[ASM-Lite] Injected attached-vendorize failure after live FullController references were retargeted to vendorized assets.",
+                        mirrorResult.TargetPath,
+                        "Disable the live-FullController failure injection after validating rollback behavior.",
+                        ASMLiteLifecycleTransactionStage.Execute,
+                        discoveredParamCount,
+                        diagnostic: null),
+                        component,
+                        avatar);
+                }
+
+                ApplyComponentVendorizedState(component, useVendorizedGeneratedAssets: true, vendorizedGeneratedAssetsPath: mirrorResult.TargetPath);
+                var afterMutationState = ResolveToolState(avatar, component);
+                string verifyFailureMessage = string.Empty;
+                string verifyFailureContext = string.Empty;
+                if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
+                    || !ASMLiteLifecycleVerification.VerifyAttachedVendorizeState(component, avatar, mirrorResult.TargetPath, out verifyFailureMessage, out verifyFailureContext))
+                {
+                    return Complete(
+                        packageOutputSnapshot,
+                        FailAttachedVendorizeAndRollback(
+                        component,
+                        avatar,
+                        beforeState,
+                        originalComponentState,
+                        mirrorResult,
+                        ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
+                            ? "[ASM-Lite] Injected attached-vendorize verification failure after component state switched to vendorized mode."
+                            : verifyFailureMessage,
+                        ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
+                            ? mirrorResult.TargetPath
+                            : verifyFailureContext,
+                        ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
+                            ? "Disable the vendorize verification failure injection after validating rollback behavior."
+                            : "Re-run attached vendorize after fixing the failing verification surface.",
+                        ASMLiteLifecycleTransactionStage.Verify,
+                        discoveredParamCount,
+                        diagnostic: null,
+                        expectedAfterFailureState: afterMutationState),
+                        component,
+                        avatar);
+                }
+
+                // Preserve the pre-finalize failure seam without retiring the delivery backup.
+                ASMLiteGeneratedAssetMirrorService.ThrowBeforeFinalizeForTesting(mirrorResult.TargetPath);
+
+                return Complete(
                     packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    descriptorResult.Message,
-                    descriptorResult.ContextPath,
-                    descriptorResult.Remediation,
-                    ASMLiteLifecycleTransactionStage.Execute,
-                    discoveredParamCount,
-                    diagnostic: null,
-                    mirrorDetail: descriptorResult),
+                    ASMLiteLifecycleTransactionResult.Pass(
+                        operation: ASMLiteLifecycleOperation.AttachedVendorize,
+                        beforeState: beforeState,
+                        afterState: ResolveToolState(avatar, component),
+                        discoveredParamCount: discoveredParamCount,
+                        message: $"[ASM-Lite] Attached vendorize transaction completed successfully for '{avatar.gameObject.name}'.",
+                        mirrorResult: mirrorResult),
                     component,
                     avatar);
             }
-
-            if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.AfterDescriptorRetarget))
+            catch (Exception ex)
             {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    "[ASM-Lite] Injected attached-vendorize failure after descriptor references were retargeted to the staged mirror.",
-                    mirrorResult.TargetPath,
-                    "Disable the descriptor-retarget failure injection after validating rollback behavior.",
-                    ASMLiteLifecycleTransactionStage.Execute,
-                    discoveredParamCount,
-                    diagnostic: null,
-                    mirrorDetail: descriptorResult),
-                    component,
-                    avatar);
+                ASMLiteLifecycleTransactionResult failure;
+                try
+                {
+                    failure = FailAttachedVendorizeAndRollback(
+                        component, avatar, beforeState, originalComponentState,
+                        mirrorResult != null && mirrorResult.Success ? mirrorResult : null,
+                        "[ASM-Lite] Attached vendorize transaction threw an exception: " + ex.Message,
+                        ex.GetType().Name, "Restore the attached state before retrying vendorize.",
+                        ASMLiteLifecycleTransactionStage.Execute, discoveredParamCount, diagnostic: null);
+                }
+                catch (Exception rollbackException)
+                {
+                    failure = ASMLiteLifecycleTransactionResult.Fail(
+                        ASMLiteLifecycleOperation.AttachedVendorize, ASMLiteLifecycleTransactionStage.Rollback,
+                        beforeState, ResolveToolState(avatar, component), ResolveToolState(avatar, component),
+                        rollbackAttempted: true, rollbackSucceeded: false,
+                        contextPath: mirrorResult?.BackupPath ?? ASMLiteAssetPaths.GeneratedDir,
+                        remediation: "Restore retained recovery assets before retrying. " + rollbackException.Message,
+                        message: "[ASM-Lite] Attached vendorize failed and rollback threw: " + ex.Message,
+                        mirrorResult: mirrorResult, discoveredParamCount: discoveredParamCount);
+                }
+                return Complete(packageOutputSnapshot, failure, component, avatar);
             }
-
-            var liveRetargetResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, mirrorResult.TargetPath, "Vendorize Transaction Live Retarget");
-            if (!liveRetargetResult.Success)
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    liveRetargetResult.Message,
-                    liveRetargetResult.ContextPath,
-                    liveRetargetResult.Remediation,
-                    ASMLiteLifecycleTransactionStage.Execute,
-                    discoveredParamCount,
-                    diagnostic: liveRetargetResult),
-                    component,
-                    avatar);
-            }
-
-            if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.AfterLiveFullControllerRetarget))
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    "[ASM-Lite] Injected attached-vendorize failure after live FullController references were retargeted to vendorized assets.",
-                    mirrorResult.TargetPath,
-                    "Disable the live-FullController failure injection after validating rollback behavior.",
-                    ASMLiteLifecycleTransactionStage.Execute,
-                    discoveredParamCount,
-                    diagnostic: null),
-                    component,
-                    avatar);
-            }
-
-            ApplyComponentVendorizedState(component, useVendorizedGeneratedAssets: true, vendorizedGeneratedAssetsPath: mirrorResult.TargetPath);
-            var afterMutationState = ResolveToolState(avatar, component);
-            string verifyFailureMessage = string.Empty;
-            string verifyFailureContext = string.Empty;
-            if (ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
-                || !ASMLiteLifecycleVerification.VerifyAttachedVendorizeState(component, avatar, mirrorResult.TargetPath, out verifyFailureMessage, out verifyFailureContext))
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
-                        ? "[ASM-Lite] Injected attached-vendorize verification failure after component state switched to vendorized mode."
-                        : verifyFailureMessage,
-                    ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
-                        ? mirrorResult.TargetPath
-                        : verifyFailureContext,
-                    ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeVerify)
-                        ? "Disable the vendorize verification failure injection after validating rollback behavior."
-                        : "Re-run attached vendorize after fixing the failing verification surface.",
-                    ASMLiteLifecycleTransactionStage.Verify,
-                    discoveredParamCount,
-                    diagnostic: null,
-                    expectedAfterFailureState: afterMutationState),
-                    component,
-                    avatar);
-            }
-
-            var finalizeMirrorResult = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedMirror(mirrorResult);
-            if (!finalizeMirrorResult.Success)
-            {
-                return CompleteAttachedVendorizeWithPackageOutputRestore(
-                    packageOutputSnapshot,
-                    FailAttachedVendorizeAndRollback(
-                    component,
-                    avatar,
-                    beforeState,
-                    originalComponentState,
-                    mirrorResult,
-                    finalizeMirrorResult.Message,
-                    finalizeMirrorResult.ContextPath,
-                    finalizeMirrorResult.Remediation,
-                    ASMLiteLifecycleTransactionStage.Execute,
-                    discoveredParamCount,
-                    diagnostic: null,
-                    mirrorDetail: finalizeMirrorResult,
-                    expectedAfterFailureState: afterMutationState),
-                    component,
-                    avatar);
-            }
-
-            return CompleteAttachedVendorizeWithPackageOutputRestore(
-                packageOutputSnapshot,
-                ASMLiteLifecycleTransactionResult.Pass(
-                    operation: ASMLiteLifecycleOperation.AttachedVendorize,
-                    beforeState: beforeState,
-                    afterState: ResolveToolState(avatar, component),
-                    discoveredParamCount: discoveredParamCount,
-                    message: $"[ASM-Lite] Attached vendorize transaction completed successfully for '{avatar.gameObject.name}'.",
-                    mirrorResult: mirrorResult),
-                component,
-                avatar);
         }
 
         internal static ASMLiteLifecycleTransactionResult ExecuteAttachedReturnToPackageManaged(ASMLiteComponent component, VRCAvatarDescriptor avatar)
@@ -333,6 +817,16 @@ namespace ASMLite.Editor
             var originalComponentState = CaptureComponentVendorizedState(component);
             ASMLiteGeneratedAssetMirrorResult deleteBackupResult = null;
 
+            var ownership = ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(avatar, vendorizedDir);
+            if (!ownership.Success)
+            {
+                return ASMLiteLifecycleTransactionResult.Fail(
+                    ASMLiteLifecycleOperation.AttachedReturnToPackageManaged, ASMLiteLifecycleTransactionStage.Preflight,
+                    beforeState, beforeState, beforeState, rollbackAttempted: false, rollbackSucceeded: false,
+                    contextPath: ownership.ContextPath, remediation: ownership.Remediation, message: ownership.Message,
+                    mirrorResult: ownership);
+            }
+
             var refreshResult = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(component.gameObject, component, "Return To Package Managed Transaction Refresh");
             if (!refreshResult.Success)
             {
@@ -368,7 +862,7 @@ namespace ASMLite.Editor
                     mirrorDetail: descriptorResult);
             }
 
-            var liveRetargetResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, ASMLiteAssetPaths.GeneratedDir, "Return To Package Managed Transaction Live Retarget");
+            var liveRetargetResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, ASMLiteAssetPaths.ResolveGeneratedDirectory(component), "Return To Package Managed Transaction Live Retarget");
             if (!liveRetargetResult.Success)
             {
                 return FailAttachedReturnAndRollback(
@@ -385,7 +879,7 @@ namespace ASMLite.Editor
                     diagnostic: liveRetargetResult);
             }
 
-            deleteBackupResult = ASMLiteGeneratedAssetMirrorService.BackupVendorizedFolderForDelete(vendorizedDir);
+            deleteBackupResult = ASMLiteGeneratedAssetMirrorService.BackupVendorizedFolderForDelete(avatar, vendorizedDir);
             if (!deleteBackupResult.Success)
             {
                 return FailAttachedReturnAndRollback(
@@ -448,7 +942,7 @@ namespace ASMLite.Editor
                     expectedAfterFailureState: afterMutationState);
             }
 
-            var finalizeDeleteResult = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedFolderDelete(deleteBackupResult);
+            var finalizeDeleteResult = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedFolderDelete(avatar, deleteBackupResult);
             if (!finalizeDeleteResult.Success)
             {
                 return FailAttachedReturnAndRollback(
@@ -510,8 +1004,17 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] Detach transaction expected PackageManaged or Vendorized state but found {beforeState}.");
             }
 
+            if (!ASMLiteBuilder.TryPreflightDirectDelivery(avatar, out string preflightDetail))
+                return ASMLiteLifecycleTransactionResult.Fail(
+                    ASMLiteLifecycleOperation.DetachToDirectDelivery, ASMLiteLifecycleTransactionStage.Preflight,
+                    beforeState, beforeState, beforeState, rollbackAttempted: false, rollbackSucceeded: false,
+                    contextPath: avatar.gameObject.name, remediation: "Provide complete descriptor assets and a free menu control before detaching.",
+                    message: preflightDetail);
+
             var snapshot = ASMLiteDirectDeliveryRollbackSnapshot.Capture(avatar);
             var componentSnapshot = ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component);
+            var packageOutputSnapshot = ASMLitePackageGeneratedOutputSnapshot.Capture();
+            ASMLiteLifecycleTransactionResult result = null;
             try
             {
                 ASMLiteInstallationState expectedDetachedState = ResolveDetachSuccessState(beforeState, vendorizeToAssets: false);
@@ -535,7 +1038,7 @@ namespace ASMLite.Editor
 
                 if (!directDeliveryResult.Success)
                 {
-                    return FailDetachAndRollback(
+                    result = FailDetachAndRollback(
                         component,
                         avatar,
                         beforeState,
@@ -548,17 +1051,31 @@ namespace ASMLite.Editor
                         diagnostic: null);
                 }
 
-                return ASMLiteLifecycleTransactionResult.Pass(
-                    operation: ASMLiteLifecycleOperation.DetachToDirectDelivery,
-                    beforeState: beforeState,
-                    afterState: directDeliveryResult.ExpectedDetachedState,
-                    discoveredParamCount: -1,
-                    message: $"[ASM-Lite] {directDeliveryResult.Detail}");
+                else
+                {
+                    result = ASMLiteLifecycleTransactionResult.Pass(
+                        operation: ASMLiteLifecycleOperation.DetachToDirectDelivery,
+                        beforeState: beforeState,
+                        afterState: directDeliveryResult.ExpectedDetachedState,
+                        discoveredParamCount: -1,
+                        message: $"[ASM-Lite] {directDeliveryResult.Detail}");
+                }
+            }
+            catch (Exception ex)
+            {
+                result = FailDetachAndRollback(
+                    component, avatar, beforeState, snapshot, componentSnapshot,
+                    "[ASM-Lite] Detach transaction threw an exception: " + ex.Message,
+                    ex.GetType().Name, "Restore the attached state before retrying detach.",
+                    ASMLiteLifecycleTransactionStage.Execute, diagnostic: null);
             }
             finally
             {
+                if (result == null || !result.Success)
+                    result = CompleteAttachedVendorizeWithPackageOutputRestore(packageOutputSnapshot, result, component, avatar);
                 snapshot.Dispose();
             }
+            return result;
         }
 
         internal static ASMLiteLifecycleTransactionResult ExecuteVendorizeAndDetach(ASMLiteComponent component, VRCAvatarDescriptor avatar)
@@ -595,73 +1112,96 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] Vendorize + detach expected PackageManaged or Vendorized state but found {beforeState}.");
             }
 
-            var componentSnapshot = ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component);
-            if (beforeState == ASMLiteInstallationState.PackageManaged)
-            {
-                var vendorizeResult = ExecuteAttachedVendorize(component, avatar).WithOperation(
-                    ASMLiteLifecycleOperation.VendorizeAndDetach,
-                    "[ASM-Lite] Vendorize + detach could not complete because the attached vendorize stage failed.");
-                if (!vendorizeResult.Success)
-                    return vendorizeResult;
-            }
+            if (!ASMLiteBuilder.TryPreflightDirectDelivery(avatar, out string preflightDetail))
+                return ASMLiteLifecycleTransactionResult.Fail(
+                    ASMLiteLifecycleOperation.VendorizeAndDetach, ASMLiteLifecycleTransactionStage.Preflight,
+                    beforeState, beforeState, beforeState, rollbackAttempted: false, rollbackSucceeded: false,
+                    contextPath: avatar.gameObject.name, remediation: "Provide complete descriptor assets and a free menu control before vendorizing and detaching.",
+                    message: preflightDetail);
 
-            var snapshot = beforeState == ASMLiteInstallationState.Vendorized
-                ? ASMLiteDirectDeliveryRollbackSnapshot.Capture(avatar)
-                : null;
+            var componentSnapshot = ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component);
+            var packageOutputSnapshot = ASMLitePackageGeneratedOutputSnapshot.Capture();
+            var snapshot = ASMLiteDirectDeliveryRollbackSnapshot.Capture(avatar);
+            ASMLiteLifecycleTransactionResult result = null;
             try
             {
-                string vendorizedDir = NormalizeOptionalPath(component.vendorizedGeneratedAssetsPath);
-                ASMLiteInstallationState expectedDetachedState = ResolveDetachSuccessState(beforeState, vendorizeToAssets: true);
-                var directDeliveryResult = ASMLiteDirectDeliveryTransaction.Execute(
-                    component,
-                    avatar,
-                    new ASMLiteDirectDeliveryTransactionPlan(
-                        expectedDetachedState,
-                        vendorizedDir,
-                        retargetDescriptorToVendorized: true,
-                        verifyFailurePoint: ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeDetachVerify,
-                        executeFailureRemediation: "Restore the attached ASM-Lite state before retrying vendorize + detach.",
-                        afterApplyFailureMessage: "[ASM-Lite] Injected vendorize + detach failure after direct-delivery content was applied but before destroy-time verification completed.",
-                        afterApplyFailureRemediation: "Disable the vendorize + detach failure injection after validating rollback behavior.",
-                        verifyFailureMessage: "[ASM-Lite] Injected vendorize + detach verification failure after direct-delivery content was applied to vendorized assets.",
-                        verifyFailureRemediation: "Disable the vendorize + detach verification failure injection after validating rollback behavior.",
-                        verificationFailureRemediation: "Restore the attached ASM-Lite state before retrying vendorize + detach.",
-                        verifyFailureContextUsesVendorizedDir: true),
-                    ShouldFailForTesting);
-
-                if (!directDeliveryResult.Success)
+                if (beforeState == ASMLiteInstallationState.PackageManaged)
                 {
-                    return FailVendorizeAndDetachAndRollback(
-                        component,
-                        avatar,
-                        beforeState,
-                        snapshot,
-                        componentSnapshot,
-                        directDeliveryResult.Message,
-                        directDeliveryResult.ContextPath,
-                        directDeliveryResult.Remediation,
-                        directDeliveryResult.FailedStage,
-                        diagnostic: null);
+                    var vendorizeResult = ExecuteAttachedVendorize(component, avatar).WithOperation(
+                        ASMLiteLifecycleOperation.VendorizeAndDetach,
+                        "[ASM-Lite] Vendorize + detach could not complete because the attached vendorize stage failed.");
+                    if (!vendorizeResult.Success)
+                        result = vendorizeResult;
                 }
 
-                return ASMLiteLifecycleTransactionResult.Pass(
-                    operation: ASMLiteLifecycleOperation.VendorizeAndDetach,
-                    beforeState: beforeState,
-                    afterState: directDeliveryResult.ExpectedDetachedState,
-                    discoveredParamCount: -1,
-                    message: $"[ASM-Lite] {directDeliveryResult.Detail}");
+                if (result == null)
+                {
+                    string vendorizedDir = NormalizeOptionalPath(component.vendorizedGeneratedAssetsPath);
+                    ASMLiteInstallationState expectedDetachedState = ResolveDetachSuccessState(beforeState, vendorizeToAssets: true);
+                    var directDeliveryResult = ASMLiteDirectDeliveryTransaction.Execute(
+                        component,
+                        avatar,
+                        new ASMLiteDirectDeliveryTransactionPlan(
+                            expectedDetachedState,
+                            vendorizedDir,
+                            retargetDescriptorToVendorized: true,
+                            verifyFailurePoint: ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeDetachVerify,
+                            executeFailureRemediation: "Restore the attached ASM-Lite state before retrying vendorize + detach.",
+                            afterApplyFailureMessage: "[ASM-Lite] Injected vendorize + detach failure after direct-delivery content was applied but before destroy-time verification completed.",
+                            afterApplyFailureRemediation: "Disable the vendorize + detach failure injection after validating rollback behavior.",
+                            verifyFailureMessage: "[ASM-Lite] Injected vendorize + detach verification failure after direct-delivery content was applied to vendorized assets.",
+                            verifyFailureRemediation: "Disable the vendorize + detach verification failure injection after validating rollback behavior.",
+                            verificationFailureRemediation: "Restore the attached ASM-Lite state before retrying vendorize + detach.",
+                            verifyFailureContextUsesVendorizedDir: true),
+                        ShouldFailForTesting);
+
+                    if (!directDeliveryResult.Success)
+                    {
+                        result = FailVendorizeAndDetachAndRollback(
+                            component,
+                            avatar,
+                            beforeState,
+                            snapshot,
+                            componentSnapshot,
+                            directDeliveryResult.Message,
+                            directDeliveryResult.ContextPath,
+                            directDeliveryResult.Remediation,
+                            directDeliveryResult.FailedStage,
+                            diagnostic: null);
+                    }
+                    else
+                    {
+                        result = ASMLiteLifecycleTransactionResult.Pass(
+                            operation: ASMLiteLifecycleOperation.VendorizeAndDetach,
+                            beforeState: beforeState,
+                            afterState: directDeliveryResult.ExpectedDetachedState,
+                            discoveredParamCount: -1,
+                            message: $"[ASM-Lite] {directDeliveryResult.Detail}");
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                result = FailVendorizeAndDetachAndRollback(
+                    component, avatar, beforeState, snapshot, componentSnapshot,
+                    "[ASM-Lite] Vendorize + detach transaction threw an exception: " + ex.Message,
+                    ex.GetType().Name, "Restore the attached state before retrying vendorize + detach.",
+                    ASMLiteLifecycleTransactionStage.Execute, diagnostic: null);
             }
             finally
             {
+                if (result == null || !result.Success)
+                    result = CompleteAttachedVendorizeWithPackageOutputRestore(packageOutputSnapshot, result, component, avatar);
                 snapshot?.Dispose();
             }
+            return result;
         }
 
         internal static ASMLiteLifecycleTransactionResult ExecuteDetachedReturnToPackageManagedRecovery(
             VRCAvatarDescriptor avatar,
             ASMLiteMigrationContinuityService.ComponentCustomizationSnapshot pendingSnapshot)
         {
-            var beforeState = ASMLiteWindow.GetAsmLiteToolState(avatar, null);
+            var beforeState = ASMLiteInstallationStateService.Resolve(avatar, null);
             if (avatar == null)
             {
                 return ASMLiteLifecycleTransactionResult.Fail(
@@ -708,6 +1248,18 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] Detached return-to-package-managed recovery expected Detached or Vendorized state but found {beforeState}.");
             }
 
+            var budget = ASMLiteBuilder.CalculateParameterBudget(avatar, pendingSnapshot).ToDiagnostic();
+            if (!budget.Success)
+            {
+                return ASMLiteLifecycleTransactionResult.Fail(
+                    operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
+                    failedStage: ASMLiteLifecycleTransactionStage.Preflight,
+                    beforeState: beforeState, afterState: beforeState, rollbackState: beforeState,
+                    rollbackAttempted: false, rollbackSucceeded: false,
+                    contextPath: budget.ContextPath, remediation: budget.Remediation,
+                    message: budget.ToLogString());
+            }
+
             var cleanup = ASMLiteBuilder.CleanUpAvatarAssetsWithReport(avatar);
             var migrationOutcome = ASMLiteMigrationContinuityService.CreateOutcomeReport(
                 default,
@@ -724,7 +1276,6 @@ namespace ASMLite.Editor
 
             try
             {
-                ASMLitePrefabCreator.CreatePrefab();
                 var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
                 if (prefabAsset == null)
                 {
@@ -732,8 +1283,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: false,
                         rollbackSucceeded: false,
                         contextPath: ASMLiteAssetPaths.Prefab,
@@ -744,7 +1295,7 @@ namespace ASMLite.Editor
                         cleanupSucceeded: true,
                         reattachAttempted: false,
                         reattachSucceeded: false,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 reattachAttempted = true;
@@ -759,8 +1310,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: avatar.gameObject.name,
@@ -771,7 +1322,7 @@ namespace ASMLite.Editor
                         cleanupSucceeded: true,
                         reattachAttempted: true,
                         reattachSucceeded: false,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 bool resolvedDetachedInstallPath = ASMLiteMigrationContinuityService.TryResolveInstallPathPrefixFromMoveMenu(
@@ -821,8 +1372,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: avatar.gameObject.name,
@@ -835,7 +1386,7 @@ namespace ASMLite.Editor
                         reattachSucceeded: false,
                         installPathAdoptionAttempted: installPathAdoptionAttempted,
                         installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 EditorUtility.SetDirty(component);
@@ -851,8 +1402,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: refreshResult.ContextPath,
@@ -866,7 +1417,7 @@ namespace ASMLite.Editor
                         reattachSucceeded: false,
                         installPathAdoptionAttempted: installPathAdoptionAttempted,
                         installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 if (!TryRefreshLiveInstallPathRouting(component, "Detached Return Recovery Routing", out string routingFailure))
@@ -877,8 +1428,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: avatar.gameObject.name,
@@ -891,7 +1442,7 @@ namespace ASMLite.Editor
                         reattachSucceeded: false,
                         installPathAdoptionAttempted: installPathAdoptionAttempted,
                         installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 var recoveryBuildResult = ASMLiteGeneratedAssetBuildTransaction.Execute(component);
@@ -904,8 +1455,8 @@ namespace ASMLite.Editor
                         operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                         failedStage: ASMLiteLifecycleTransactionStage.Execute,
                         beforeState: beforeState,
-                        afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: string.IsNullOrWhiteSpace(recoveryBuildResult.ContextPath) ? ASMLiteAssetPaths.GeneratedDir : recoveryBuildResult.ContextPath,
@@ -919,7 +1470,7 @@ namespace ASMLite.Editor
                         reattachSucceeded: false,
                         installPathAdoptionAttempted: installPathAdoptionAttempted,
                         installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 if (!adoption.Adopted && packageManagedSnapshot.UseCustomInstallPath)
@@ -933,8 +1484,8 @@ namespace ASMLite.Editor
                             operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                             failedStage: ASMLiteLifecycleTransactionStage.Verify,
                             beforeState: beforeState,
-                            afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                            rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                            afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                            rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                             rollbackAttempted: true,
                             rollbackSucceeded: true,
                             contextPath: avatar.gameObject.name,
@@ -947,7 +1498,7 @@ namespace ASMLite.Editor
                             reattachSucceeded: false,
                             installPathAdoptionAttempted: installPathAdoptionAttempted,
                             installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                            recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                            recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                     }
                 }
 
@@ -963,7 +1514,7 @@ namespace ASMLite.Editor
                         failedStage: ASMLiteLifecycleTransactionStage.Verify,
                         beforeState: beforeState,
                         afterState: ASMLiteInstallationState.PackageManaged,
-                        rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                        rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                         rollbackAttempted: true,
                         rollbackSucceeded: true,
                         contextPath: ShouldFailForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringDetachedRecoveryVerify)
@@ -982,7 +1533,7 @@ namespace ASMLite.Editor
                         reattachSucceeded: false,
                         installPathAdoptionAttempted: installPathAdoptionAttempted,
                         installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                        recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                        recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
                 }
 
                 if (pendingLegacyMoveMenuHelpers > 0)
@@ -1022,8 +1573,8 @@ namespace ASMLite.Editor
                     operation: ASMLiteLifecycleOperation.DetachedReturnToPackageManagedRecovery,
                     failedStage: ASMLiteLifecycleTransactionStage.Execute,
                     beforeState: beforeState,
-                    afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
-                    rollbackState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                    afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
+                    rollbackState: ASMLiteInstallationStateService.Resolve(avatar, null),
                     rollbackAttempted: reattachAttempted,
                     rollbackSucceeded: true,
                     contextPath: ex.GetType().Name,
@@ -1036,7 +1587,7 @@ namespace ASMLite.Editor
                     reattachSucceeded: false,
                     installPathAdoptionAttempted: installPathAdoptionAttempted,
                     installPathAdoptionSucceeded: installPathAdoptionSucceeded,
-                    recoveredState: ASMLiteWindow.GetAsmLiteToolState(avatar, null));
+                    recoveredState: ASMLiteInstallationStateService.Resolve(avatar, null));
             }
         }
 
@@ -1070,7 +1621,7 @@ namespace ASMLite.Editor
                     + ASMLiteAssetPaths.Prefab + "; " + ASMLiteAssetPaths.Prefab + ".meta";
                 string remediation = "Restore the package generated output templates before retrying: git restore -- "
                     + ASMLiteAssetPaths.GeneratedDir + " " + ASMLiteAssetPaths.Prefab + ". " + ex.Message;
-                string message = "[ASM-Lite] Attached vendorize transaction failed while restoring package generated output templates.";
+                string message = "[ASM-Lite] Lifecycle transaction failed while restoring package generated output templates.";
                 ASMLiteBuildDiagnosticResult innerDiagnostic = result != null && result.Diagnostic != null && !result.Diagnostic.Success
                     ? result.Diagnostic
                     : null;
@@ -1088,7 +1639,7 @@ namespace ASMLite.Editor
                     afterState: ResolveToolState(avatar, component),
                     rollbackState: result != null && !result.Success ? result.RollbackState : ResolveToolState(avatar, component),
                     rollbackAttempted: result != null && result.RollbackAttempted,
-                    rollbackSucceeded: result != null && result.RollbackSucceeded,
+                    rollbackSucceeded: false,
                     contextPath: contextPath,
                     remediation: remediation,
                     message: message,
@@ -1118,7 +1669,7 @@ namespace ASMLite.Editor
             bool rollbackAttempted = true;
 
             var restoreDescriptorResult = ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToPackageManaged(avatar, mirrorResult?.TargetPath ?? string.Empty);
-            var restoreLiveResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, ASMLiteAssetPaths.GeneratedDir, "Vendorize Transaction Rollback Live Retarget");
+            var restoreLiveResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, ASMLiteAssetPaths.ResolveGeneratedDirectory(component), "Vendorize Transaction Rollback Live Retarget");
             ApplyComponentVendorizedState(component, originalComponentState.UseVendorizedGeneratedAssets, originalComponentState.VendorizedGeneratedAssetsPath);
             var rollbackMirrorResult = mirrorResult != null
                 ? ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(mirrorResult)
@@ -1219,7 +1770,7 @@ namespace ASMLite.Editor
                 AssetDatabase.SaveAssets();
             }
             bool rollbackSucceeded = snapshotRestored
-                && ASMLiteLifecycleVerification.VerifyAttachedStateAfterDetachRollback(component, avatar, beforeState, out _, out _);
+                && ASMLiteLifecycleVerification.VerifyAttachedStateAfterDetachRollback(component, avatar, beforeState, snapshot.DetachedBaselineState, out _, out _);
             var rollbackState = ResolveToolState(avatar, component);
             string effectiveContext = string.IsNullOrWhiteSpace(rollbackFailureContext) ? contextPath : rollbackFailureContext;
             string effectiveRemediation = string.IsNullOrWhiteSpace(rollbackFailureRemediation) ? remediation : rollbackFailureRemediation;
@@ -1228,7 +1779,7 @@ namespace ASMLite.Editor
                 operation: ASMLiteLifecycleOperation.DetachToDirectDelivery,
                 failedStage: failedStage,
                 beforeState: beforeState,
-                afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
                 rollbackState: rollbackState,
                 rollbackAttempted: rollbackAttempted,
                 rollbackSucceeded: rollbackSucceeded,
@@ -1267,7 +1818,9 @@ namespace ASMLite.Editor
                     PrefabUtility.RecordPrefabInstancePropertyModifications(component);
                     AssetDatabase.SaveAssets();
                 }
-                rollbackSucceeded = rollbackResult.Success;
+                bool snapshotRestored = snapshot != null && snapshot.TryRestore(avatar, out _, out _);
+                rollbackSucceeded = rollbackResult.Success && snapshotRestored
+                    && ASMLiteLifecycleVerification.VerifyAttachedStateAfterDetachRollback(component, avatar, beforeState, snapshot.DetachedBaselineState, out _, out _);
                 rollbackState = rollbackSucceeded ? rollbackResult.AfterState : rollbackResult.RollbackState;
                 rollbackDiagnostic = rollbackResult.Diagnostic;
                 rollbackMirrorResult = rollbackResult.MirrorResult;
@@ -1285,7 +1838,7 @@ namespace ASMLite.Editor
                     AssetDatabase.SaveAssets();
                 }
                 rollbackSucceeded = snapshotRestored
-                    && ASMLiteLifecycleVerification.VerifyAttachedStateAfterDetachRollback(component, avatar, beforeState, out _, out _);
+                    && ASMLiteLifecycleVerification.VerifyAttachedStateAfterDetachRollback(component, avatar, beforeState, snapshot.DetachedBaselineState, out _, out _);
                 rollbackState = ResolveToolState(avatar, component);
                 rollbackDiagnostic = rollbackSucceeded
                     ? ASMLiteBuildDiagnosticResult.Pass()
@@ -1296,7 +1849,7 @@ namespace ASMLite.Editor
                 operation: ASMLiteLifecycleOperation.VendorizeAndDetach,
                 failedStage: failedStage,
                 beforeState: beforeState,
-                afterState: ASMLiteWindow.GetAsmLiteToolState(avatar, null),
+                afterState: ASMLiteInstallationStateService.Resolve(avatar, null),
                 rollbackState: rollbackState,
                 rollbackAttempted: rollbackAttempted,
                 rollbackSucceeded: rollbackSucceeded,
@@ -1402,7 +1955,7 @@ namespace ASMLite.Editor
 
         private static ASMLiteInstallationState ResolveToolState(VRCAvatarDescriptor avatar, ASMLiteComponent component)
         {
-            return ASMLiteWindow.GetAsmLiteToolState(avatar, component);
+            return ASMLiteInstallationStateService.Resolve(avatar, component);
         }
 
         private static ASMLiteLifecycleTransactionStage MapMirrorStage(ASMLiteGeneratedAssetMirrorStage mirrorStage)

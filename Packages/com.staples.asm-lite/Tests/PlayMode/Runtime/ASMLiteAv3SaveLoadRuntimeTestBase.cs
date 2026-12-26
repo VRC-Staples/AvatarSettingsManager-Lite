@@ -135,8 +135,6 @@ namespace ASMLite.Tests.PlayMode
             ASMLiteAv3SaveLoadHarness.Descriptor("ASMTest_FloatUnsaved_B", VRCExpressionParameters.ValueType.Float),
         };
 
-        private const string Av3OscApiUserTypeLoadNoise = "TypeLoadException: VTable setup of type VRC.Core.APIUser failed";
-
         private AsmLiteTestContext _ctx;
         private GameObject _realUatRootInstance;
         private bool _hadVrcFuryPlayModePref;
@@ -165,12 +163,6 @@ namespace ASMLite.Tests.PlayMode
                 yield break;
 
             yield return new EnterPlayMode();
-        }
-
-        protected static void ExpectAv3OscApiUserTypeLoadNoiseIfCi()
-        {
-            if (string.Equals(Environment.GetEnvironmentVariable("CI"), "true", StringComparison.OrdinalIgnoreCase))
-                LogAssert.Expect(LogType.Exception, Av3OscApiUserTypeLoadNoise);
         }
 
         protected void BuildAndWireAvatarFixture(params VRCExpressionParameters.Parameter[] additionalSavedParameters)
@@ -202,14 +194,15 @@ namespace ASMLite.Tests.PlayMode
             Assert.AreEqual(expectedDiscoveredCount, buildResult,
                 $"Runtime: Build should discover only saved/non-excluded parameters. expected={expectedDiscoveredCount} got={buildResult}.");
 
-            var generatedParams = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(generatedParams, $"Runtime: generated expression params missing at {ASMLiteAssetPaths.ExprParams}.");
+            var generatedParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsTrue((generatedParams.parameters ?? Array.Empty<VRCExpressionParameters.Parameter>())
                     .Any(parameter => parameter != null && parameter.name == ASMLiteAv3RuntimeBridge.ASMLiteControlParameterName),
                 "Runtime: generated expression params must include ASMLite_Ctrl before AV3 visibility check.");
 
-            var generatedController = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-            Assert.IsNotNull(generatedController, $"Runtime: generated FX controller missing at {ASMLiteAssetPaths.FXController}.");
+            var generatedController = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
 
             var mergedParams = BuildMergedParameters(_ctx.ParamsAsset, generatedParams);
             AssetDatabase.DeleteAsset(MergedParamsPath);
@@ -240,14 +233,15 @@ namespace ASMLite.Tests.PlayMode
             Assert.AreEqual(sourceParameters.Length, buildResult,
                 $"Runtime: Build should discover exactly the supplied source parameters. expected={sourceParameters.Length} got={buildResult}.");
 
-            var generatedParams = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(generatedParams, $"Runtime: generated expression params missing at {ASMLiteAssetPaths.ExprParams}.");
+            var generatedParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsTrue((generatedParams.parameters ?? Array.Empty<VRCExpressionParameters.Parameter>())
                     .Any(parameter => parameter != null && parameter.name == ASMLiteAv3RuntimeBridge.ASMLiteControlParameterName),
                 "Runtime: generated expression params must include ASMLite_Ctrl before AV3 save/load checks.");
 
-            var generatedController = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-            Assert.IsNotNull(generatedController, $"Runtime: generated FX controller missing at {ASMLiteAssetPaths.FXController}.");
+            var generatedController = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
 
             var mergedParams = BuildMergedParameters(_ctx.ParamsAsset, generatedParams);
             AssetDatabase.DeleteAsset(MergedParamsPath);
@@ -321,14 +315,15 @@ namespace ASMLite.Tests.PlayMode
                 + $"selectedSaved=[{string.Join(", ", selectedSavedNames.OrderBy(name => name, StringComparer.Ordinal))}] "
                 + $"excludedCount={excludedNames.Length} got={buildResult}.");
 
-            var generatedParams = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(generatedParams, $"External UAT: generated expression params missing at {ASMLiteAssetPaths.ExprParams}.");
+            var generatedParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(component,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsTrue((generatedParams.parameters ?? Array.Empty<VRCExpressionParameters.Parameter>())
                     .Any(parameter => parameter != null && parameter.name == ASMLiteAv3RuntimeBridge.ASMLiteControlParameterName),
                 "External UAT: generated expression params must include ASMLite_Ctrl before real UAT runtime check.");
 
-            var generatedController = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-            Assert.IsNotNull(generatedController, $"External UAT: generated FX controller missing at {ASMLiteAssetPaths.FXController}.");
+            var generatedController = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(component,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
 
             var mergedParams = BuildMergedParameters(descriptor.expressionParameters, generatedParams);
             AssetDatabase.DeleteAsset(RealUatMergedParamsPath);
@@ -535,7 +530,7 @@ namespace ASMLite.Tests.PlayMode
             return merged;
         }
 
-        private static void WireFxController(VRCAvatarDescriptor descriptor, AnimatorController controller)
+        internal static void WireFxController(VRCAvatarDescriptor descriptor, AnimatorController controller)
         {
             var layers = descriptor.baseAnimationLayers;
             if (layers == null || layers.Length < 5)
@@ -706,6 +701,9 @@ namespace ASMLite.Tests.PlayMode
         private void DestroyTestAvatar()
         {
             RestoreVrcFuryPlayModeProcessing();
+            // Do not leave scanned descriptors behind for a later VRCFury-triggered AV3 restart.
+            var emulator = GameObject.Find(ASMLiteAv3RuntimeBridge.EmulatorObjectName);
+            if (emulator != null) UnityEngine.Object.DestroyImmediate(emulator);
             var avatar = _ctx?.AvatarGo != null ? _ctx.AvatarGo : GameObject.Find(TestAvatarName);
             ASMLiteTestFixtures.TearDownTestAvatar(avatar);
             AssetDatabase.DeleteAsset(MergedParamsPath);

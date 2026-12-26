@@ -7,6 +7,7 @@ using UnityEngine;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 using ASMLite;
 using VRC.SDK3.Avatars.Components;
@@ -34,7 +35,7 @@ namespace ASMLite.Editor
     /// opaque canonical identifiers (no renaming), while filtering empty entries and
     /// ASMLite_-prefixed names to avoid self-referential backup loops.
     /// </summary>
-    public static class ASMLiteBuilder
+    public static partial class ASMLiteBuilder
     {
         // ─── Constants ────────────────────────────────────────────────────────
 
@@ -130,7 +131,7 @@ namespace ASMLite.Editor
             internal LegacyAliasContinuityReport Report { get; }
         }
 
-        private readonly struct ParsedBackupName
+        internal readonly struct ParsedBackupName
         {
             internal ParsedBackupName(int slot, string sourceParamName)
             {
@@ -239,7 +240,8 @@ namespace ASMLite.Editor
             VRCAvatarDescriptor avDesc,
             List<VRCExpressionParameters.Parameter> discoveredParams,
             HashSet<string> excludedCanonicalNames,
-            ref int matchedExclusionCount)
+            ref int matchedExclusionCount,
+            bool requireAsmLiteScope = true)
         {
             if (avDesc?.gameObject == null || discoveredParams == null)
                 return 0;
@@ -254,7 +256,7 @@ namespace ASMLite.Editor
 
             var matchedExcludedToggleNames = new HashSet<string>(StringComparer.Ordinal);
             int addedCount = 0;
-            var assignedToggleParams = ASMLiteToggleNameBroker.DiscoverAssignedToggleExpressionParameters(avDesc.gameObject);
+            var assignedToggleParams = ASMLiteToggleNameBroker.DiscoverAssignedToggleExpressionParameters(avDesc.gameObject, requireAsmLiteScope: requireAsmLiteScope);
             AddDiscoveredVrcFuryParams(
                 assignedToggleParams,
                 discoveredParams,
@@ -263,7 +265,7 @@ namespace ASMLite.Editor
                 matchedExcludedToggleNames,
                 ref addedCount);
 
-            var plannedToggleParams = ASMLiteToggleNameBroker.DiscoverPlannedToggleExpressionParameters(avDesc.gameObject, avDesc);
+            var plannedToggleParams = ASMLiteToggleNameBroker.DiscoverPlannedToggleExpressionParameters(avDesc.gameObject, avDesc, requireAsmLiteScope: requireAsmLiteScope);
             AddDiscoveredVrcFuryParams(
                 plannedToggleParams,
                 discoveredParams,
@@ -272,7 +274,7 @@ namespace ASMLite.Editor
                 matchedExcludedToggleNames,
                 ref addedCount);
 
-            var fullControllerParams = ASMLiteToggleNameBroker.DiscoverStableFullControllerExpressionParameters(avDesc.gameObject);
+            var fullControllerParams = ASMLiteToggleNameBroker.DiscoverStableFullControllerExpressionParameters(avDesc.gameObject, requireAsmLiteScope: requireAsmLiteScope);
             AddDiscoveredVrcFuryParams(
                 fullControllerParams,
                 discoveredParams,
@@ -281,7 +283,7 @@ namespace ASMLite.Editor
                 matchedExcludedToggleNames,
                 ref addedCount);
 
-            var plannedFullControllerParams = ASMLiteToggleNameBroker.DiscoverPlannedFullControllerExpressionParameters(avDesc.gameObject);
+            var plannedFullControllerParams = ASMLiteToggleNameBroker.DiscoverPlannedFullControllerExpressionParameters(avDesc.gameObject, requireAsmLiteScope: requireAsmLiteScope);
             AddDiscoveredVrcFuryParams(
                 plannedFullControllerParams,
                 discoveredParams,
@@ -414,7 +416,13 @@ namespace ASMLite.Editor
         /// </summary>
         public static int Build(ASMLiteComponent component)
         {
-            var diagnostic = TryBuildWithDiagnostics(component, out int discoveredParamCount);
+            return BuildForLifecycle(component, null);
+        }
+
+        internal static int BuildForLifecycle(ASMLiteComponent component,
+            Action<ASMLiteGeneratedAssetMirrorResult, ASMLiteFullControllerReferenceSnapshot> retainGeneratedGraph)
+        {
+            var diagnostic = TryBuildWithDiagnostics(component, out int discoveredParamCount, retainGeneratedGraph);
             s_latestBuildDiagnostic = diagnostic;
 
             if (!diagnostic.Success)
@@ -431,7 +439,8 @@ namespace ASMLite.Editor
             return s_latestBuildDiagnostic;
         }
 
-        internal static ASMLiteBuildDiagnosticResult TryBuildWithDiagnostics(ASMLiteComponent component, out int discoveredParamCount)
+        internal static ASMLiteBuildDiagnosticResult TryBuildWithDiagnostics(ASMLiteComponent component, out int discoveredParamCount,
+            Action<ASMLiteGeneratedAssetMirrorResult, ASMLiteFullControllerReferenceSnapshot> retainGeneratedGraph = null)
         {
             discoveredParamCount = -1;
 
@@ -458,13 +467,23 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] Build failed: no VRCAvatarDescriptor found in parent hierarchy of '{component.gameObject.name}'.");
             }
 
-            if (!TryRepairPackageGeneratedFxControllerIfCorrupt("Build"))
+            var budgetDiagnostic = CalculateParameterBudget(avDesc,
+                ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component)).ToDiagnostic();
+            if (!budgetDiagnostic.Success) return budgetDiagnostic;
+
+            var capture = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(component,
+                "Build rollback baseline", out var previousReferences);
+            if (!capture.Success && ASMLiteFullControllerWiring.HasLiveVrcFuryComponent(component))
+                return capture;
+
+            ASMLiteBuildDiagnosticResult RestoreReferencesOnFailure(ASMLiteBuildDiagnosticResult failure)
             {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: ASMLiteAssetPaths.FXController,
-                    remediation: "Repair or regenerate the packaged FX controller asset before rebuilding.",
-                    message: $"[ASM-Lite] Build failed: could not repair generated FX controller before rebuilding '{component.gameObject.name}'.");
+                if (!capture.Success)
+                    return failure;
+                var restored = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(
+                    component, previousReferences, "Build rollback wiring");
+                return restored.Success ? failure : ASMLiteBuildDiagnosticResult.Fail(restored.Code,
+                    restored.ContextPath, restored.Remediation, restored.Message, failure);
             }
 
             // Keep live VRCFury FullController asset wiring intact for preprocess/upload
@@ -474,12 +493,19 @@ namespace ASMLite.Editor
             var fullControllerWiringResult = TryEnsureLiveFullControllerAssetWiringWithDiagnostics(component, "Build");
             if (!fullControllerWiringResult.Success)
             {
-                return WrapCriticalBuildFailure(
+                return RestoreReferencesOnFailure(WrapCriticalBuildFailure(
                     buildCode: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
                     message: $"[ASM-Lite] Build failed: could not ensure live VRCFury FullController asset wiring on '{component.gameObject.name}'.",
                     contextPath: "content",
                     remediation: "Fix FullController wiring schema drift before build.",
-                    innerDiagnostic: fullControllerWiringResult);
+                    innerDiagnostic: fullControllerWiringResult));
+            }
+
+            if (!capture.Success)
+            {
+                capture = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(component,
+                    "Build rollback baseline", out previousReferences);
+                if (!capture.Success) return capture;
             }
 
             // Keep live VRCFury FullController install-prefix wiring aligned with
@@ -488,12 +514,12 @@ namespace ASMLite.Editor
             var installPathSyncResult = TrySyncInstallPathRoutingWithDiagnostics(component);
             if (!installPathSyncResult.Success)
             {
-                return WrapCriticalBuildFailure(
+                return RestoreReferencesOnFailure(WrapCriticalBuildFailure(
                     buildCode: ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed,
                     message: $"[ASM-Lite] Build failed: could not sync live FullController install-prefix wiring on '{component.gameObject.name}'.",
                     contextPath: ASMLiteDriftProbe.MenuPrefixPath,
                     remediation: "Fix install-prefix wiring schema drift before build.",
-                    innerDiagnostic: installPathSyncResult);
+                    innerDiagnostic: installPathSyncResult));
             }
 
             if (avDesc.expressionParameters == null)
@@ -564,7 +590,7 @@ namespace ASMLite.Editor
             var legacyAliasPlan = BuildBackupNamePlan(
                 component.slotCount,
                 discoveredParams,
-                GetExistingGeneratedBackupNames(),
+                ASMLiteMigrationContinuityService.GetExistingGeneratedBackupNames(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.ExprParams)),
                 ASMLiteToggleNameBroker.GetLatestGlobalParamMappings(),
                 expandedExcludedNames);
             s_latestLegacyAliasReport = legacyAliasPlan.Report;
@@ -572,14 +598,83 @@ namespace ASMLite.Editor
             Debug.Log(
                 $"[ASM-Lite] Legacy backup continuity: mapped={legacyAliasPlan.Report.MappedCount}, mirrored={legacyAliasPlan.Report.MirroredCount}, unmatched={legacyAliasPlan.Report.UnmatchedCount}, malformed={legacyAliasPlan.Report.MalformedCount}.");
 
-            // 5-7. Generate stub assets (delivery source for VRCFury FullController).
-            PopulateFXController(discoveredParams, component.slotCount, legacyAliasPlan.LegacyAliasBindings);
-            PopulateExpressionParams(discoveredParams, legacyAliasPlan.Names);
-            PopulateExpressionMenu(component);
+            // Populate only an avatar-owned staged graph. Retain its previous identities
+            // until descriptor and live FullController references select the new graph.
+            using var descriptorSnapshot = ASMLiteDirectDeliveryRollbackSnapshot.Capture(avDesc);
+            string sourceDir = ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            var staged = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(avDesc, sourceDir, stagedDir =>
+            {
+                string fxPath = ASMLiteAssetPaths.InGeneratedDirectory(stagedDir, ASMLiteAssetPaths.FXController);
+                if (!TryRepairGeneratedFxControllerIfCorrupt(fxPath, "Build staged FX"))
+                    throw new InvalidOperationException("Could not repair the avatar-owned staged FX controller.");
+                PopulateFXController(AssetDatabase.LoadAssetAtPath<AnimatorController>(fxPath), discoveredParams, component.slotCount, legacyAliasPlan.LegacyAliasBindings);
+                PopulateExpressionParams(AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.InGeneratedDirectory(stagedDir, ASMLiteAssetPaths.ExprParams)), discoveredParams, legacyAliasPlan.Names);
+                PopulateExpressionMenu(component, stagedDir);
+            }, workingAssets: true);
+            if (!staged.Success)
+                return RestoreReferencesOnFailure(ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                    staged.ContextPath, staged.Remediation, staged.Message));
 
-            // 8. Flush generated assets to disk for downstream VF consumption.
-            AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
+            bool completed = false;
+            ASMLiteBuildDiagnosticResult generationResult = ASMLiteBuildDiagnosticResult.Pass();
+            try
+            {
+                // The old graph now lives in BackupPath; references moved with its GUIDs.
+                string previousDir = string.IsNullOrEmpty(staged.BackupPath) ? sourceDir : staged.BackupPath;
+                var descriptorRetarget = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssets(avDesc,
+                    previousDir, staged.TargetPath, ASMLiteGeneratedAssetMirrorOperation.RetargetAvatarToVendorized,
+                    "[ASM-Lite] Could not select the avatar-owned generated graph.");
+                // Legacy/mixed routing can still reference package templates after a working graph exists.
+                if (descriptorRetarget.Success && previousDir != ASMLiteAssetPaths.GeneratedDir)
+                    descriptorRetarget = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssets(avDesc,
+                        ASMLiteAssetPaths.GeneratedDir, staged.TargetPath, ASMLiteGeneratedAssetMirrorOperation.RetargetAvatarToVendorized,
+                        "[ASM-Lite] Could not select the avatar-owned generated graph.");
+                if (!descriptorRetarget.Success)
+                    generationResult = ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                        descriptorRetarget.ContextPath, descriptorRetarget.Remediation, descriptorRetarget.Message);
+                else
+                    generationResult = ASMLiteFullControllerWiring.TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(component, staged.TargetPath, "Build avatar-owned wiring");
+                if (generationResult.Success)
+                {
+                    if (retainGeneratedGraph != null)
+                    {
+                        retainGeneratedGraph(staged, previousReferences);
+                        completed = true;
+                    }
+                    else
+                    {
+                        var finalized = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedMirror(staged);
+                        completed = finalized.Success;
+                        if (!completed)
+                            generationResult = ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                                finalized.ContextPath, finalized.Remediation, finalized.Message);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                generationResult = ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                    staged.TargetPath, "Restore the retained avatar-owned graph before retrying.", ex.Message);
+            }
+            finally
+            {
+                if (!completed)
+                {
+                    var rollback = ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(staged);
+                    if (!rollback.Success)
+                        generationResult = ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                            staged.BackupPath, rollback.Remediation, rollback.Message, generationResult);
+                    else if (!descriptorSnapshot.TryRestore(avDesc, out string context, out string remediation))
+                        generationResult = ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                            context, remediation, "[ASM-Lite] Generated graph reference rollback failed.", generationResult);
+                    var liveRestore = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(component,
+                        previousReferences, "Build rollback wiring");
+                    if (!liveRestore.Success)
+                        generationResult = ASMLiteBuildDiagnosticResult.Fail(liveRestore.Code, liveRestore.ContextPath,
+                            liveRestore.Remediation, liveRestore.Message, generationResult);
+                }
+            }
+            if (!generationResult.Success) return generationResult;
 
             // 9. Log completion
 #if ASM_LITE_VERBOSE
@@ -588,6 +683,137 @@ namespace ASMLite.Editor
 
             discoveredParamCount = discoveredParams.Count;
             return ASMLiteBuildDiagnosticResult.Pass();
+        }
+
+        // The SDK invokes the component's preprocess callback after VRCFury merges its
+        // FullController. Reconcile only that disposable build output; never edit the
+        // avatar's authored FX controller or expression-parameters asset.
+        public static bool ReconcileAfterVrcFury(ASMLiteComponent component)
+        {
+            var avatar = component != null ? component.GetComponentInParent<VRCAvatarDescriptor>() : null;
+            if (avatar == null)
+                return false;
+
+            AnimatorController bakedFx = null;
+            foreach (var layer in avatar.baseAnimationLayers)
+                if (layer.type == VRCAvatarDescriptor.AnimLayerType.FX)
+                    bakedFx = layer.animatorController as AnimatorController;
+
+            string bakedPath = AssetDatabase.GetAssetPath(bakedFx);
+            if (bakedFx == null || !bakedPath.StartsWith("Packages/com.vrcfury.temp/Builds/", StringComparison.Ordinal))
+            {
+                Debug.LogError("[ASM-Lite] Late FX reconciliation refused: FX is not VRCFury-generated build output.");
+                return false;
+            }
+
+            var generatedFx = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.FXController));
+            var generatedParams = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.ExprParams));
+            if (generatedFx == null || generatedParams?.parameters == null || avatar.expressionParameters?.parameters == null)
+                return false;
+
+            var drivers = new List<KeyValuePair<VRC_AvatarParameterDriver, VRC_AvatarParameterDriver>>();
+            foreach (var sourceLayer in generatedFx.layers)
+            {
+                AnimatorControllerLayer targetLayer = null;
+                foreach (var candidate in bakedFx.layers)
+                {
+                    if (candidate.name != sourceLayer.name
+                        && !candidate.name.EndsWith("] " + sourceLayer.name, StringComparison.Ordinal))
+                        continue;
+                    if (targetLayer != null)
+                        return false;
+                    targetLayer = candidate;
+                }
+                if (targetLayer?.stateMachine == null || sourceLayer.stateMachine == null)
+                {
+                    Debug.LogError("[ASM-Lite] Late FX reconciliation refused: generated slot layer was not merged.");
+                    return false;
+                }
+
+                foreach (var sourceChild in sourceLayer.stateMachine.states)
+                {
+                    var sourceState = sourceChild.state;
+                    if (sourceState == null || !(sourceState.name.StartsWith("SaveSlot", StringComparison.Ordinal)
+                        || sourceState.name.StartsWith("LoadSlot", StringComparison.Ordinal)
+                        || sourceState.name.StartsWith("ResetSlot", StringComparison.Ordinal)))
+                        continue;
+                    AnimatorState targetState = null;
+                    foreach (var targetChild in targetLayer.stateMachine.states)
+                        if (targetChild.state != null && targetChild.state.name == sourceState.name)
+                            targetState = targetChild.state;
+                    var sourceDriver = Array.Find(sourceState.behaviours, behaviour => behaviour is VRC_AvatarParameterDriver) as VRC_AvatarParameterDriver;
+                    var targetDriver = targetState != null ? Array.Find(targetState.behaviours, behaviour => behaviour is VRC_AvatarParameterDriver) as VRC_AvatarParameterDriver : null;
+                    if (sourceDriver == null || targetDriver == null || sourceDriver.parameters == null)
+                    {
+                        Debug.LogError("[ASM-Lite] Late FX reconciliation refused: slot driver was not merged.");
+                        return false;
+                    }
+                    drivers.Add(new KeyValuePair<VRC_AvatarParameterDriver, VRC_AvatarParameterDriver>(sourceDriver, targetDriver));
+                }
+            }
+
+            var existingFx = new Dictionary<string, AnimatorControllerParameter>(StringComparer.Ordinal);
+            foreach (var parameter in bakedFx.parameters)
+                if (!existingFx.ContainsKey(parameter.name)) existingFx.Add(parameter.name, parameter);
+            var existingExpr = new Dictionary<string, VRCExpressionParameters.Parameter>(StringComparer.Ordinal);
+            foreach (var parameter in avatar.expressionParameters.parameters)
+                if (parameter != null && !existingExpr.ContainsKey(parameter.name)) existingExpr.Add(parameter.name, parameter);
+
+            foreach (var parameter in generatedFx.parameters)
+                if (parameter.name.StartsWith("ASMLite_", StringComparison.Ordinal)
+                    && existingFx.TryGetValue(parameter.name, out var existing) && existing.type != parameter.type)
+                    return false;
+            foreach (var parameter in generatedParams.parameters)
+                if (parameter != null && existingExpr.TryGetValue(parameter.name, out var existing)
+                    && existing.valueType != parameter.valueType)
+                    return false;
+
+            var expressionList = new List<VRCExpressionParameters.Parameter>(avatar.expressionParameters.parameters);
+            int expressionAdded = 0;
+            foreach (var parameter in generatedParams.parameters)
+            {
+                if (parameter == null || existingExpr.ContainsKey(parameter.name)
+                    || !parameter.name.StartsWith("ASMLite_", StringComparison.Ordinal)) continue;
+                expressionList.Add(parameter);
+                existingExpr.Add(parameter.name, parameter);
+                expressionAdded++;
+            }
+            var proposedParameters = expressionList.ToArray();
+            var budget = MeasureParameterBudget(proposedParameters).ToDiagnostic();
+            // Retain stale output entries. Do not reject a reducible intermediate array:
+            // VRCFury deduplicates again during compression before the final callback.
+            if (!budget.Success
+                && proposedParameters.Select(p => p?.name).Distinct(StringComparer.Ordinal).Count() == proposedParameters.Length
+                && CalculateParameterBudget(avatar,
+                    ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component)).Complete)
+            {
+                Debug.LogError(budget.ToLogString());
+                return false;
+            }
+
+            int fxAdded = 0;
+            foreach (var parameter in generatedFx.parameters)
+            {
+                if (existingFx.ContainsKey(parameter.name)) continue;
+                if (!parameter.name.StartsWith("ASMLite_", StringComparison.Ordinal)
+                    && !existingExpr.ContainsKey(parameter.name)) continue;
+                bakedFx.AddParameter(parameter);
+                existingFx.Add(parameter.name, parameter);
+                fxAdded++;
+            }
+
+            var expressionCopy = UnityEngine.Object.Instantiate(avatar.expressionParameters);
+            expressionCopy.parameters = proposedParameters;
+            avatar.expressionParameters = expressionCopy;
+
+            foreach (var pair in drivers)
+            {
+                pair.Value.parameters = new List<VRC_AvatarParameterDriver.Parameter>(pair.Key.parameters);
+                EditorUtility.SetDirty(pair.Value);
+            }
+            EditorUtility.SetDirty(bakedFx);
+            Debug.Log($"[ASM-Lite] Reconciled post-VRCFury FX: parameters={fxAdded}, expressionParameters={expressionAdded}, drivers={drivers.Count}.");
+            return true;
         }
 
         /// <summary>
@@ -626,51 +852,7 @@ namespace ASMLite.Editor
                 innerDiagnostic: innerDiagnostic.Success ? null : innerDiagnostic);
         }
 
-        private static Type FindTypeByFullName(string fullName)
-        {
-            if (string.IsNullOrEmpty(fullName))
-                return null;
 
-            Type firstMatch = null;
-            Type nonTestMatch = null;
-
-            var assemblies = AppDomain.CurrentDomain.GetAssemblies();
-            for (int i = 0; i < assemblies.Length; i++)
-            {
-                var asm = assemblies[i];
-                if (asm == null)
-                    continue;
-
-                var t = asm.GetType(fullName, throwOnError: false);
-                if (t == null)
-                    continue;
-
-                firstMatch ??= t;
-
-                string asmName = asm.GetName()?.Name ?? string.Empty;
-                bool isTestAssembly = asmName.IndexOf("Test", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                if (!isTestAssembly)
-                    nonTestMatch ??= t;
-
-                if (string.Equals(asmName, "VRCFury", StringComparison.Ordinal)
-                    || asmName.StartsWith("VRCFury.", StringComparison.Ordinal))
-                {
-                    return t;
-                }
-            }
-
-            return nonTestMatch ?? firstMatch;
-        }
-
-        private static bool TryEnsureLiveFullControllerAssetWiring(ASMLiteComponent component, string contextLabel)
-        {
-            var result = TryEnsureLiveFullControllerAssetWiringWithDiagnostics(component, contextLabel);
-            if (!result.Success)
-                Debug.LogError(result.ToLogString());
-
-            return result.Success;
-        }
 
         private static ASMLiteBuildDiagnosticResult TryEnsureLiveFullControllerAssetWiringWithDiagnostics(ASMLiteComponent component, string contextLabel)
         {
@@ -684,8 +866,12 @@ namespace ASMLite.Editor
 
         internal static bool TryRepairPackageGeneratedFxControllerIfCorrupt(string contextLabel)
         {
-            string controllerPath = ASMLiteAssetPaths.FXController;
-            string fullPath = Path.GetFullPath(controllerPath);
+            return TryRepairGeneratedFxControllerIfCorrupt(ASMLiteAssetPaths.FXController, contextLabel);
+        }
+
+        private static bool TryRepairGeneratedFxControllerIfCorrupt(string controllerPath, string contextLabel)
+        {
+            string fullPath = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(Application.dataPath), controllerPath));
             if (!File.Exists(fullPath))
             {
                 Debug.LogError($"[ASM-Lite] {contextLabel}: Generated FX controller file was not found at '{controllerPath}'.");
@@ -781,10 +967,12 @@ namespace ASMLite.Editor
             }
         }
 
-        private static int CountDanglingLocalFileIds(string controllerText)
+        internal static int CountDanglingLocalFileIds(string controllerText)
         {
             if (string.IsNullOrEmpty(controllerText))
                 return 0;
+
+            controllerText = controllerText.Replace(((char)13).ToString(), string.Empty);
 
             var definedIds = new HashSet<string>(StringComparer.Ordinal);
             foreach (Match match in Regex.Matches(controllerText, @"^--- !u!\d+ &(-?\d+)$", RegexOptions.Multiline))
@@ -870,8 +1058,8 @@ namespace ASMLite.Editor
                 routingObject.transform.SetParent(avDesc.transform, false);
             }
 
-            var vfType = FindTypeByFullName("VF.Model.VRCFury");
-            var moveMenuType = FindTypeByFullName("VF.Model.Feature.MoveMenuItem");
+            var vfType = ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.VRCFury");
+            var moveMenuType = ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.Feature.MoveMenuItem");
             if (vfType == null || moveMenuType == null)
                 return false;
 
@@ -932,7 +1120,16 @@ namespace ASMLite.Editor
                 bool requiresRouting = !string.IsNullOrEmpty(effectivePrefix);
                 bool routed = TrySyncInstallPathMoveMenuRouting(component);
                 bool cleared = TryClearLiveFullControllerMenuPrefixOverride(component);
-                if (requiresRouting ? routed : (routed || cleared))
+                if (!cleared)
+                {
+                    return ASMLiteBuildDiagnosticResult.Fail(
+                        code: ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed,
+                        contextPath: ASMLiteDriftProbe.MenuPrefixPath,
+                        remediation: "Ensure the live FullController menu prefix is readable and empty before using prefab-instance MoveMenu routing.",
+                        message: "[ASM-Lite] Install-path sync failed: the direct FullController menu prefix could not be confirmed empty.");
+                }
+
+                if (routed)
                     return ASMLiteBuildDiagnosticResult.Pass();
 
                 return ASMLiteBuildDiagnosticResult.Fail(
@@ -940,7 +1137,7 @@ namespace ASMLite.Editor
                     contextPath: "MoveMenu routing",
                     remediation: requiresRouting
                         ? "Ensure prefab-instance install-path routing can update MoveMenu when a custom install prefix is enabled."
-                        : "Ensure prefab-instance install-path sync can either remove routing helpers or clear stale FullController prefix overrides when no custom install prefix is enabled.");
+                        : "Ensure prefab-instance install-path sync can remove routing helpers when no custom install prefix is enabled.");
             }
 
             return ASMLiteFullControllerWiring.TrySyncLiveMenuPrefixWithDiagnostics(component);
@@ -953,19 +1150,19 @@ namespace ASMLite.Editor
         /// AnimatorController, then marks the asset dirty for the consolidated
         /// SaveAssets call in Build().
         ///
-        /// Generates control parameters and backup/default parameters in the managed FX controller.
+        /// Generates control, live-source, and default parameters in the managed FX controller.
+        /// Backup storage remains in the expression parameter asset, not the FX parameter table.
         /// Uses one shared local control Int (ASMLite_Ctrl) for all slot actions.
         /// </summary>
         private static void PopulateFXController(
+            AnimatorController ctrl,
             List<VRCExpressionParameters.Parameter> avatarParams,
             int slotCount,
             List<LegacyAliasBinding> legacyAliasBindings)
         {
-            var ctrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
             if (ctrl == null)
             {
-                Debug.LogError($"[ASM-Lite] Cannot load AnimatorController at '{ASMLiteAssetPaths.FXController}'.");
-                return;
+                throw new InvalidOperationException("[ASM-Lite] Avatar-owned FX controller is missing.");
             }
 
             string expectedControllerName = Path.GetFileNameWithoutExtension(ASMLiteAssetPaths.FXController);
@@ -982,16 +1179,9 @@ namespace ASMLite.Editor
             for (int i = 0; i < avatarParams.Count; i++)
                 mappedTypes[i] = MapValueType(avatarParams[i].valueType);
 
-            // Declare the discovered avatar parameters directly in the FX controller.
-            // This is required for two reasons:
-            //   1. VRCAvatarParameterDriver Copy sources must be declared as parameters
-            //      in the FX controller that contains the driving state, otherwise the
-            //      runtime treats the source as missing and the Copy is a silent no-op.
-            //   2. VRCFury's FullController merge uses globalParams=["*"] to connect
-            //      FX controller parameters to the avatar's global parameter space.
-            //      Parameters referenced only in driver entries (not declared) are not
-            //      promoted by this binding, so the Save Copy would read from an
-            //      unconnected local rather than the live avatar parameter value.
+            // Declare live sources for VRCFury's FullController globalParams=["*"] binding.
+            // Backup-only storage is already declared in the expression schema; duplicating
+            // it in FX makes the controller parameter table grow with every active slot.
             // Track names added to guard against duplicate avatar param names.
             var addedParams = new HashSet<string>();
             for (int i = 0; i < avatarParams.Count; i++)
@@ -1003,79 +1193,6 @@ namespace ASMLite.Editor
                     Debug.LogWarning($"[ASM-Lite] Duplicate discovered parameter skipped: '{p.name}'");
             }
 
-            // Add per-slot backup parameters: ASMLite_Bak_S{slot}_{paramName}
-            for (int slot = 1; slot <= slotCount; slot++)
-            {
-                for (int i = 0; i < avatarParams.Count; i++)
-                {
-                    string bakName = $"ASMLite_Bak_S{slot}_{avatarParams[i].name}";
-                    if (addedParams.Add(bakName))
-                        ctrl.AddParameter(bakName, mappedTypes[i]);
-                    else
-                        Debug.LogWarning($"[ASM-Lite] Duplicate FX parameter skipped: '{bakName}'");
-                }
-            }
-
-            if (legacyAliasBindings != null && legacyAliasBindings.Count > 0)
-            {
-                var typeBySource = new Dictionary<string, AnimatorControllerParameterType>(StringComparer.Ordinal);
-                for (int i = 0; i < avatarParams.Count; i++)
-                {
-                    var param = avatarParams[i];
-                    if (param == null || string.IsNullOrWhiteSpace(param.name))
-                        continue;
-
-                    if (!typeBySource.ContainsKey(param.name))
-                        typeBySource.Add(param.name, mappedTypes[i]);
-                }
-
-                for (int i = 0; i < legacyAliasBindings.Count; i++)
-                {
-                    var binding = legacyAliasBindings[i];
-                    if (string.IsNullOrWhiteSpace(binding.LegacyBackupName))
-                        continue;
-
-                    if (!typeBySource.TryGetValue(binding.SourceParamName, out var mappedType))
-                        continue;
-
-                    if (addedParams.Add(binding.LegacyBackupName))
-                        ctrl.AddParameter(binding.LegacyBackupName, mappedType);
-                }
-            }
-
-            // Add default parameters (one set, not per-slot): ASMLite_Def_{paramName}
-            for (int i = 0; i < avatarParams.Count; i++)
-            {
-                var p = avatarParams[i];
-                string defName = $"ASMLite_Def_{p.name}";
-                if (!addedParams.Add(defName))
-                {
-                    Debug.LogWarning($"[ASM-Lite] Duplicate FX parameter skipped: '{defName}'");
-                    continue;
-                }
-
-                var acp = new AnimatorControllerParameter
-                {
-                    name = $"ASMLite_Def_{p.name}",
-                    type = mappedTypes[i]
-                };
-
-                // Seed default value from the avatar's expression parameter
-                switch (p.valueType)
-                {
-                    case VRCExpressionParameters.ValueType.Int:
-                        acp.defaultInt = (int)p.defaultValue;
-                        break;
-                    case VRCExpressionParameters.ValueType.Float:
-                        acp.defaultFloat = p.defaultValue;
-                        break;
-                    case VRCExpressionParameters.ValueType.Bool:
-                        acp.defaultBool = p.defaultValue != 0f;
-                        break;
-                }
-
-                ctrl.AddParameter(acp);
-            }
 
             // Generate one layer per slot.
             for (int slot = 1; slot <= slotCount; slot++)
@@ -1182,7 +1299,7 @@ namespace ASMLite.Editor
             var seenDriverParams = new HashSet<string>(StringComparer.Ordinal);
             var seenSavePairs = new HashSet<string>(StringComparer.Ordinal);
             var seenLoadPairs = new HashSet<string>(StringComparer.Ordinal);
-            var seenResetPairs = new HashSet<string>(StringComparer.Ordinal);
+            var seenResetDestinations = new HashSet<string>(StringComparer.Ordinal);
 
             for (int i = 0; i < avatarParams.Count; i++)
             {
@@ -1199,31 +1316,32 @@ namespace ASMLite.Editor
                 }
 
                 string deterministicBackupName = $"ASMLite_Bak_S{slot}_{p.name}";
-                string defaultName = $"ASMLite_Def_{p.name}";
 
                 bool isBoolParameter = p.valueType == VRCExpressionParameters.ValueType.Bool;
-                AddDriverCopy(saveParams, seenSavePairs, p.name, deterministicBackupName, isBoolParameter);
-                AddDriverCopy(loadParams, seenLoadPairs, deterministicBackupName, p.name, isBoolParameter);
+                // Match the typed defaults seeded on the controller, not runtime default parameters.
+                float configuredDefault = isBoolParameter ? (p.defaultValue != 0f ? 1f : 0f)
+                    : p.valueType == VRCExpressionParameters.ValueType.Int ? (int)p.defaultValue : p.defaultValue;
+                AddDriverCopy(saveParams, seenSavePairs, p.name, deterministicBackupName);
+                AddDriverCopy(loadParams, seenLoadPairs, deterministicBackupName, p.name);
                 // Clear the slot's backup param to default so a subsequent
                 // Load on this slot returns defaults instead of stale saved values.
                 // Also apply defaults back to the live avatar parameter immediately
                 // so Clear Preset visibly resets the avatar instead of requiring an
                 // extra Load action afterward.
-                AddDriverCopy(resetParams, seenResetPairs, defaultName, deterministicBackupName, isBoolParameter);
-                AddDriverCopy(resetParams, seenResetPairs, defaultName, p.name, isBoolParameter);
+                AddDriverReset(resetParams, seenResetDestinations, deterministicBackupName, configuredDefault);
+                AddDriverReset(resetParams, seenResetDestinations, p.name, configuredDefault);
 
                 AddLegacyAliasDriverCopiesForSlot(
                     slot,
                     p.name,
-                    defaultName,
-                    isBoolParameter,
+                    configuredDefault,
                     legacyAliasBindings,
                     saveParams,
                     seenSavePairs,
                     loadParams,
                     seenLoadPairs,
                     resetParams,
-                    seenResetPairs);
+                    seenResetDestinations);
             }
 
             // Zone B: trailing Set entries reset shared control Int back to idle (0)
@@ -1285,15 +1403,14 @@ namespace ASMLite.Editor
         private static void AddLegacyAliasDriverCopiesForSlot(
             int slot,
             string sourceParamName,
-            string defaultName,
-            bool isBoolParameter,
+            float configuredDefault,
             List<LegacyAliasBinding> bindings,
             List<VRC_AvatarParameterDriver.Parameter> saveParams,
             HashSet<string> seenSavePairs,
             List<VRC_AvatarParameterDriver.Parameter> loadParams,
             HashSet<string> seenLoadPairs,
             List<VRC_AvatarParameterDriver.Parameter> resetParams,
-            HashSet<string> seenResetPairs)
+            HashSet<string> seenResetDestinations)
         {
             if (bindings == null || bindings.Count == 0)
                 return;
@@ -1308,19 +1425,35 @@ namespace ASMLite.Editor
                 if (string.IsNullOrWhiteSpace(binding.LegacyBackupName))
                     continue;
 
-                AddDriverCopy(saveParams, seenSavePairs, sourceParamName, binding.LegacyBackupName, isBoolParameter);
-                AddDriverCopy(loadParams, seenLoadPairs, binding.LegacyBackupName, sourceParamName, isBoolParameter);
-                AddDriverCopy(resetParams, seenResetPairs, defaultName, binding.LegacyBackupName, isBoolParameter);
-                AddDriverCopy(resetParams, seenResetPairs, defaultName, sourceParamName, isBoolParameter);
+                AddDriverCopy(saveParams, seenSavePairs, sourceParamName, binding.LegacyBackupName);
+                AddDriverCopy(loadParams, seenLoadPairs, binding.LegacyBackupName, sourceParamName);
+                AddDriverReset(resetParams, seenResetDestinations, binding.LegacyBackupName, configuredDefault);
+                AddDriverReset(resetParams, seenResetDestinations, sourceParamName, configuredDefault);
             }
+        }
+
+        private static void AddDriverReset(
+            List<VRC_AvatarParameterDriver.Parameter> target,
+            HashSet<string> seenDestinations,
+            string destination,
+            float configuredDefault)
+        {
+            if (string.IsNullOrWhiteSpace(destination) || !seenDestinations.Add(destination))
+                return;
+
+            target.Add(new VRC_AvatarParameterDriver.Parameter
+            {
+                type = VRC_AvatarParameterDriver.ChangeType.Set,
+                name = destination,
+                value = configuredDefault,
+            });
         }
 
         private static void AddDriverCopy(
             List<VRC_AvatarParameterDriver.Parameter> target,
             HashSet<string> seenPairs,
             string source,
-            string destination,
-            bool preClearBoolDestination = false)
+            string destination)
         {
             if (target == null || seenPairs == null)
                 return;
@@ -1330,16 +1463,6 @@ namespace ASMLite.Editor
             string key = source + "\u001F" + destination;
             if (!seenPairs.Add(key))
                 return;
-
-            if (preClearBoolDestination)
-            {
-                target.Add(new VRC_AvatarParameterDriver.Parameter
-                {
-                    type = VRC_AvatarParameterDriver.ChangeType.Set,
-                    name = destination,
-                    value = 0f,
-                });
-            }
 
             target.Add(new VRC_AvatarParameterDriver.Parameter
             {
@@ -1360,7 +1483,7 @@ namespace ASMLite.Editor
         /// Only legacy backup params are preserved. Legacy control params are not kept.
         /// If a generated backup name exists, generated wins and legacy is ignored.
         /// </summary>
-        private static bool TryParseBackupName(string backupName, out ParsedBackupName parsed)
+        internal static bool TryParseBackupName(string backupName, out ParsedBackupName parsed)
         {
             parsed = default;
 
@@ -1437,24 +1560,31 @@ namespace ASMLite.Editor
         }
 
         /// <summary>
-        /// Writes one local shared control trigger param (ASMLite_Ctrl), runtime-only
-        /// default params used by Clear Preset, plus slot backup params into the managed
+        /// Writes one local shared control trigger param (ASMLite_Ctrl)
+        /// plus slot backup params into the managed
         /// VRCExpressionParameters asset.
         ///
         /// Legacy backup params from prior schemas are preserved when not colliding
         /// with the current schema to avoid dropping existing user presets.
         /// </summary>
-        private static void PopulateExpressionParams(List<VRCExpressionParameters.Parameter> avatarParams, List<string> backupNames)
+        private static void PopulateExpressionParams(VRCExpressionParameters paramsAsset, List<VRCExpressionParameters.Parameter> avatarParams, List<string> backupNames)
         {
-            var paramsAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
             if (paramsAsset == null)
             {
-                Debug.LogError($"[ASM-Lite] Cannot load VRCExpressionParameters at '{ASMLiteAssetPaths.ExprParams}'.");
-                return;
+                throw new InvalidOperationException("[ASM-Lite] Avatar-owned expression parameters are missing.");
             }
 
-            int avatarParamCount = avatarParams?.Count ?? 0;
-            int totalCount = 1 + avatarParamCount + (backupNames != null ? backupNames.Count : 0);
+            paramsAsset.parameters = CreateExpressionSchema(avatarParams, backupNames, paramsAsset.parameters);
+            EditorUtility.SetDirty(paramsAsset);
+            // SaveAssets is called once in Build() after all three Populate methods complete.
+        }
+
+        private static VRCExpressionParameters.Parameter[] CreateExpressionSchema(
+            List<VRCExpressionParameters.Parameter> avatarParams,
+            List<string> backupNames,
+            VRCExpressionParameters.Parameter[] existingParameters)
+        {
+            int totalCount = 1 + (backupNames != null ? backupNames.Count : 0);
             var generated = new List<VRCExpressionParameters.Parameter>(totalCount);
 
             // Control Int used by ASM-Lite's FX layers and menu buttons.
@@ -1469,27 +1599,6 @@ namespace ASMLite.Editor
                 networkSynced = false,
             });
 
-            // Clear Preset restores slot backups from these runtime-only default keys.
-            // Keep them local-only and unsaved so they remain available to VRCFury's
-            // merged parameter set without consuming synced bits or persisting slot data.
-            if (avatarParams != null)
-            {
-                for (int i = 0; i < avatarParams.Count; i++)
-                {
-                    var source = avatarParams[i];
-                    if (source == null || string.IsNullOrWhiteSpace(source.name))
-                        continue;
-
-                    generated.Add(new VRCExpressionParameters.Parameter
-                    {
-                        name          = $"ASMLite_Def_{source.name}",
-                        valueType     = source.valueType,
-                        defaultValue  = source.defaultValue,
-                        saved         = false,
-                        networkSynced = false,
-                    });
-                }
-            }
 
             var resolvedBackupNames = backupNames ?? new List<string>();
 
@@ -1501,9 +1610,9 @@ namespace ASMLite.Editor
             // Pre-build a lookup for existing asset params so legacy preservation
             // is O(1) per entry rather than O(n*m) with FirstOrDefault inside the loop.
             var existingByName = new Dictionary<string, VRCExpressionParameters.Parameter>(StringComparer.Ordinal);
-            if (paramsAsset.parameters != null)
+            if (existingParameters != null)
             {
-                foreach (var p in paramsAsset.parameters)
+                foreach (var p in existingParameters)
                 {
                     if (p != null && !string.IsNullOrEmpty(p.name) && !existingByName.ContainsKey(p.name))
                         existingByName[p.name] = p;
@@ -1561,10 +1670,7 @@ namespace ASMLite.Editor
                     Debug.LogWarning($"[ASM-Lite] Duplicate parameter name dropped from generated output: '{p.name}'");
             }
 
-            paramsAsset.parameters = writeIdx == merged.Length ? merged : merged[..writeIdx];
-
-            EditorUtility.SetDirty(paramsAsset);
-            // SaveAssets is called once in Build() after all three Populate methods complete.
+            return writeIdx == merged.Length ? merged : merged[..writeIdx];
         }
 
         /// <summary>
@@ -1588,7 +1694,7 @@ namespace ASMLite.Editor
         /// triggering an import cycle per CreateAsset call. In-memory ScriptableObject
         /// references are used throughout: no LoadAssetAtPath reload after CreateAsset.
         /// </summary>
-        private static void PopulateExpressionMenu(ASMLiteComponent component)
+        private static void PopulateExpressionMenu(ASMLiteComponent component, string generatedDir)
         {
             int slotCount = component.slotCount;
 
@@ -1634,28 +1740,33 @@ namespace ASMLite.Editor
                 slotIcons[slot - 1] = ResolveSlotIcon(component, slot, iconPresets, iconLoadCache);
 
             // ── Load root menu in-place BEFORE the batch (preserves stable GUID) ──
-            var rootMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            var rootMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.InGeneratedDirectory(generatedDir, ASMLiteAssetPaths.Menu));
             if (rootMenu == null)
             {
-                Debug.LogError($"[ASM-Lite] Cannot load VRCExpressionsMenu at '{ASMLiteAssetPaths.Menu}'.");
-                return;
+                throw new InvalidOperationException("[ASM-Lite] Avatar-owned root menu is missing.");
             }
 
-            string generatedDir    = ASMLiteAssetPaths.GeneratedDir;
-            string presetsMenuPath = ASMLiteGeneratedOwnershipPolicy.GeneratedPresetsMenuPath;
+            string presetsMenuPath = generatedDir + "/" + ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName;
 
             // In-memory arrays for references used outside the batch block.
             var confirmMenus      = new VRCExpressionsMenu[slotCount];
             var resetConfirmMenus = new VRCExpressionsMenu[slotCount];
             var slotMenus         = new VRCExpressionsMenu[slotCount];
+            // Detach can populate the live graph. Preserve the identities retained by rollback and inbound references.
+            var presetsMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(presetsMenuPath)
+                ?? ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+            for (int slot = 1; slot <= slotCount; slot++)
+            {
+                confirmMenus[slot - 1] = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>($"{generatedDir}/ASMLite_Slot{slot}_ConfirmMenu.asset");
+                resetConfirmMenus[slot - 1] = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>($"{generatedDir}/ASMLite_Slot{slot}_ResetConfirmMenu.asset");
+                slotMenus[slot - 1] = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>($"{generatedDir}/ASMLite_Slot{slot}_Menu.asset");
+            }
 
-            // ── Batch all delete/create operations to avoid per-asset import cycles ──
+            // ── Batch creation of any missing menus to avoid per-asset import cycles ──
             try
             {
                 AssetDatabase.StartAssetEditing();
 
-                // Delete any existing presets wrapper (safe no-op if path doesn't exist)
-                AssetDatabase.DeleteAsset(presetsMenuPath);
 
                 for (int slot = 1; slot <= slotCount; slot++)
                 {
@@ -1663,11 +1774,6 @@ namespace ASMLite.Editor
                     string confirmPath      = $"{generatedDir}/ASMLite_Slot{slot}_ConfirmMenu.asset";
                     string resetConfirmPath = $"{generatedDir}/ASMLite_Slot{slot}_ResetConfirmMenu.asset";
 
-                    // Unconditional deletes: AssetDatabase.DeleteAsset is a safe no-op
-                    // on paths that don't exist, so no existence check is needed.
-                    AssetDatabase.DeleteAsset(slotPath);
-                    AssetDatabase.DeleteAsset(confirmPath);
-                    AssetDatabase.DeleteAsset(resetConfirmPath);
 
                     // Resolve control parameter values for this slot using shared Int encoding.
                     float saveParamValue  = (float)((slot - 1) * 3 + 1);
@@ -1675,7 +1781,7 @@ namespace ASMLite.Editor
                     float clearParamValue = (float)((slot - 1) * 3 + 3);
 
                     // ── Save confirm sub-menu ─────────────────────────────────────
-                    var confirmMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+                    var confirmMenu = confirmMenus[slot - 1] ?? ScriptableObject.CreateInstance<VRCExpressionsMenu>();
                     confirmMenu.controls = new List<VRCExpressionsMenu.Control>
                     {
                         new VRCExpressionsMenu.Control
@@ -1687,11 +1793,11 @@ namespace ASMLite.Editor
                             icon      = iconSave,
                         }
                     };
-                    AssetDatabase.CreateAsset(confirmMenu, confirmPath);
+                    PersistGeneratedMenu(confirmMenu, confirmPath);
                     confirmMenus[slot - 1] = confirmMenu;
 
                     // ── Reset confirm sub-menu ────────────────────────────────────
-                    var resetConfirmMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+                    var resetConfirmMenu = resetConfirmMenus[slot - 1] ?? ScriptableObject.CreateInstance<VRCExpressionsMenu>();
                     resetConfirmMenu.controls = new List<VRCExpressionsMenu.Control>
                     {
                         new VRCExpressionsMenu.Control
@@ -1703,11 +1809,11 @@ namespace ASMLite.Editor
                             icon      = iconReset,
                         }
                     };
-                    AssetDatabase.CreateAsset(resetConfirmMenu, resetConfirmPath);
+                    PersistGeneratedMenu(resetConfirmMenu, resetConfirmPath);
                     resetConfirmMenus[slot - 1] = resetConfirmMenu;
 
                     // ── Slot sub-menu (Save / Load / Clear Preset) ───────────────────────
-                    var slotMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+                    var slotMenu = slotMenus[slot - 1] ?? ScriptableObject.CreateInstance<VRCExpressionsMenu>();
                     slotMenu.controls = new List<VRCExpressionsMenu.Control>
                     {
                         new VRCExpressionsMenu.Control
@@ -1733,7 +1839,7 @@ namespace ASMLite.Editor
                             icon    = iconReset,
                         },
                     };
-                    AssetDatabase.CreateAsset(slotMenu, slotPath);
+                    PersistGeneratedMenu(slotMenu, slotPath);
                     slotMenus[slot - 1] = slotMenu;
                 }
             }
@@ -1748,7 +1854,6 @@ namespace ASMLite.Editor
             // ── Build the ASM-Lite wrapper menu using in-memory slot references ──
             // StopAssetEditing() has processed the batch; in-memory ScriptableObject
             // references are valid: no LoadAssetAtPath reload needed.
-            var presetsMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
             presetsMenu.controls = new List<VRCExpressionsMenu.Control>();
             for (int slot = 1; slot <= slotCount; slot++)
             {
@@ -1760,7 +1865,7 @@ namespace ASMLite.Editor
                     icon    = slotIcons[slot - 1],
                 });
             }
-            AssetDatabase.CreateAsset(presetsMenu, presetsMenuPath);
+            PersistGeneratedMenu(presetsMenu, presetsMenuPath);
             // presetsMenu in-memory reference remains valid: no reload needed.
 
             // ── Point root at the ASM-Lite wrapper (single entry) ────────────
@@ -1784,6 +1889,14 @@ namespace ASMLite.Editor
 #if ASM_LITE_VERBOSE
             Debug.Log($"[ASM-Lite] PopulateExpressionMenu: generated root + ASM-Lite wrapper + {slotCount} slot menus + {slotCount} confirm menus.");
 #endif
+        }
+
+        private static void PersistGeneratedMenu(VRCExpressionsMenu menu, string path)
+        {
+            if (EditorUtility.IsPersistent(menu))
+                EditorUtility.SetDirty(menu);
+            else
+                AssetDatabase.CreateAsset(menu, path);
         }
 
         // ─── Migration ────────────────────────────────────────────────────────
@@ -1834,10 +1947,31 @@ namespace ASMLite.Editor
             var expandedExcludedNames = ExpandExcludedNamesWithToggleMappings(exclusionReport.CanonicalExcludedNames);
             var discoveredParams = GetFinalAvatarParams(avDesc, expandedExcludedNames, out _);
 
-            PopulateExpressionMenu(component);
-            InjectFXLayers(avDesc, discoveredParams, component.slotCount);
-            InjectExpressionParams(avDesc, component.slotCount, discoveredParams);
-            InjectExpressionMenu(avDesc, component);
+            if (!TryPreflightDirectDelivery(avDesc, out detail))
+                return false;
+
+            string generatedDir = component.useVendorizedGeneratedAssets
+                ? component.vendorizedGeneratedAssetsPath : ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            if (generatedDir == ASMLiteAssetPaths.GeneratedDir)
+            {
+                if (Build(component) < 0)
+                {
+                    detail = GetLatestBuildDiagnosticResult().ToLogString();
+                    return false;
+                }
+                generatedDir = ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            }
+            var retarget = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssetsToVendorized(avDesc, generatedDir);
+            if (!retarget.Success)
+            {
+                detail = retarget.ToLogString();
+                return false;
+            }
+            PopulateExpressionMenu(component, generatedDir);
+            if (!InjectExpressionMenu(avDesc, component, out detail)
+                || !InjectFXLayers(avDesc, discoveredParams, component.slotCount, generatedDir, out detail)
+                || !InjectExpressionParams(avDesc, component.slotCount, discoveredParams, out detail))
+                return false;
 
             EditorUtility.SetDirty(avDesc);
             AssetDatabase.SaveAssets();
@@ -1849,14 +1983,31 @@ namespace ASMLite.Editor
 
         // ─── Legacy descriptor-injection helpers (retired from normal flow) ───
 
+        internal static bool TryPreflightDirectDelivery(VRCAvatarDescriptor avatar, out string detail)
+        {
+            detail = string.Empty;
+            if (avatar?.expressionsMenu == null)
+                detail = "[ASM-Lite] Detach failed: no expressionsMenu on avatar descriptor.";
+            else if (avatar.expressionParameters == null)
+                detail = "[ASM-Lite] Detach failed: no expressionParameters on avatar descriptor.";
+            else if (avatar.baseAnimationLayers == null
+                || !avatar.baseAnimationLayers.Any(layer => layer.type == VRCAvatarDescriptor.AnimLayerType.FX))
+                detail = "[ASM-Lite] Detach failed: no FX layer on avatar descriptor.";
+            else if ((avatar.expressionsMenu.controls?.Count(control =>
+                !ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, avatar)) ?? 0) >= 8)
+                detail = "[ASM-Lite] Detach failed: avatar expression menu already has 8 unrelated controls.";
+            return string.IsNullOrEmpty(detail);
+        }
+
         /// <summary>
         /// Injects ASM-Lite FX layers and parameters directly into the avatar's
         /// FX AnimatorController. Removes any previously injected ASMLite_ layers
         /// and parameters first (idempotent). If the avatar has no custom FX
         /// controller, the stub controller is assigned directly.
         /// </summary>
-        private static void InjectFXLayers(VRCAvatarDescriptor avDesc, List<VRCExpressionParameters.Parameter> avatarParams, int slotCount)
+        private static bool InjectFXLayers(VRCAvatarDescriptor avDesc, List<VRCExpressionParameters.Parameter> avatarParams, int slotCount, string generatedDir, out string detail)
         {
+            detail = string.Empty;
             // Find the FX layer in baseAnimationLayers (type == FX)
             int fxIndex = -1;
             for (int i = 0; i < avDesc.baseAnimationLayers.Length; i++)
@@ -1870,8 +2021,8 @@ namespace ASMLite.Editor
 
             if (fxIndex < 0)
             {
-                Debug.LogWarning("[ASM-Lite] No FX layer found in avatar descriptor. Cannot inject FX layers.");
-                return;
+                detail = "[ASM-Lite] No FX layer found in avatar descriptor. Cannot inject FX layers.";
+                return false;
             }
 
             var fxLayer = avDesc.baseAnimationLayers[fxIndex];
@@ -1880,7 +2031,7 @@ namespace ASMLite.Editor
             // If no custom FX controller exists, assign our stub directly
             if (ctrl == null || fxLayer.isDefault)
             {
-                var stubCtrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+                var stubCtrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.InGeneratedDirectory(generatedDir, ASMLiteAssetPaths.FXController));
                 if (stubCtrl != null)
                 {
                     fxLayer.isDefault = false;
@@ -1893,9 +2044,10 @@ namespace ASMLite.Editor
                 }
                 else
                 {
-                    Debug.LogError("[ASM-Lite] InjectFXLayers: stub FX controller not found.");
+                    detail = "[ASM-Lite] InjectFXLayers: stub FX controller not found.";
+                    return false;
                 }
-                return;
+                return true;
             }
 
             // Remove existing ASMLite_ layers (iterate backwards)
@@ -1948,41 +2100,6 @@ namespace ASMLite.Editor
                     ctrl.AddParameter(avatarParams[i].name, mappedTypes[i]);
             }
 
-            // Add per-slot backup and default parameters
-            for (int slot = 1; slot <= slotCount; slot++)
-            {
-                for (int i = 0; i < avatarParams.Count; i++)
-                {
-                    string bakName = $"ASMLite_Bak_S{slot}_{avatarParams[i].name}";
-                    if (addedParams.Add(bakName))
-                        ctrl.AddParameter(bakName, mappedTypes[i]);
-                }
-            }
-            for (int i = 0; i < avatarParams.Count; i++)
-            {
-                string defName = $"ASMLite_Def_{avatarParams[i].name}";
-                if (!addedParams.Add(defName))
-                    continue;
-
-                var acp = new AnimatorControllerParameter
-                {
-                    name = defName,
-                    type = mappedTypes[i]
-                };
-                switch (avatarParams[i].valueType)
-                {
-                    case VRCExpressionParameters.ValueType.Int:
-                        acp.defaultInt = (int)avatarParams[i].defaultValue;
-                        break;
-                    case VRCExpressionParameters.ValueType.Float:
-                        acp.defaultFloat = avatarParams[i].defaultValue;
-                        break;
-                    case VRCExpressionParameters.ValueType.Bool:
-                        acp.defaultBool = avatarParams[i].defaultValue != 0f;
-                        break;
-                }
-                ctrl.AddParameter(acp);
-            }
 
             // Add slot layers
             for (int slot = 1; slot <= slotCount; slot++)
@@ -1993,6 +2110,7 @@ namespace ASMLite.Editor
 #if ASM_LITE_VERBOSE
             Debug.Log($"[ASM-Lite] InjectFXLayers: injected {slotCount} slot layers into avatar FX controller '{AssetDatabase.GetAssetPath(ctrl)}'.");
 #endif
+            return true;
         }
 
         /// <summary>
@@ -2000,13 +2118,14 @@ namespace ASMLite.Editor
         /// VRCExpressionParameters asset. Removes any previously injected ASMLite_
         /// parameters first (idempotent).
         /// </summary>
-        private static void InjectExpressionParams(VRCAvatarDescriptor avDesc, int slotCount, List<VRCExpressionParameters.Parameter> avatarParams)
+        private static bool InjectExpressionParams(VRCAvatarDescriptor avDesc, int slotCount, List<VRCExpressionParameters.Parameter> avatarParams, out string detail)
         {
+            detail = string.Empty;
             var exprParams = avDesc.expressionParameters;
             if (exprParams == null)
             {
-                Debug.LogWarning("[ASM-Lite] InjectExpressionParams: no expressionParameters on avatar descriptor.");
-                return;
+                detail = "[ASM-Lite] InjectExpressionParams: no expressionParameters on avatar descriptor.";
+                return false;
             }
 
             // Filter out any existing ASMLite_ entries
@@ -2072,6 +2191,7 @@ namespace ASMLite.Editor
 #if ASM_LITE_VERBOSE
             Debug.Log($"[ASM-Lite] InjectExpressionParams: {asmParams.Count} ASM-Lite params injected into avatar expression parameters.");
 #endif
+            return true;
         }
 
         /// <summary>
@@ -2079,40 +2199,38 @@ namespace ASMLite.Editor
         /// VRCExpressionsMenu. Removes any previously injected entry first
         /// (idempotent). The submenu references the generated presets menu asset.
         /// </summary>
-        private static void InjectExpressionMenu(VRCAvatarDescriptor avDesc, ASMLiteComponent component)
+        private static bool InjectExpressionMenu(VRCAvatarDescriptor avDesc, ASMLiteComponent component, out string detail)
         {
+            detail = string.Empty;
             var rootMenu = avDesc.expressionsMenu;
             if (rootMenu == null)
             {
-                Debug.LogWarning("[ASM-Lite] InjectExpressionMenu: no expressionsMenu on avatar descriptor.");
-                return;
+                detail = "[ASM-Lite] InjectExpressionMenu: no expressionsMenu on avatar descriptor.";
+                return false;
             }
 
             if (rootMenu.controls == null)
                 rootMenu.controls = new List<VRCExpressionsMenu.Control>();
 
             // Load the generated presets menu that PopulateExpressionMenu created.
-            string presetsMenuPath = ASMLiteGeneratedOwnershipPolicy.GeneratedPresetsMenuPath;
+            string generatedDir = component.useVendorizedGeneratedAssets ? component.vendorizedGeneratedAssetsPath : ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            string presetsMenuPath = generatedDir + "/" + ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName;
             var presetsMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(presetsMenuPath);
             if (presetsMenu == null)
             {
-                Debug.LogError($"[ASM-Lite] InjectExpressionMenu: presets menu not found at '{presetsMenuPath}'. Was PopulateExpressionMenu called first?");
-                return;
+                detail = $"[ASM-Lite] InjectExpressionMenu: presets menu not found at '{presetsMenuPath}'. Was PopulateExpressionMenu called first?";
+                return false;
             }
 
             string effectiveRootControlName = ResolveEffectiveRootControlName(component);
 
-            // Remove existing ASM-Lite root entries (idempotent), including stale names
-            // from toggle flips between custom and default root naming.
-            rootMenu.controls.RemoveAll(c =>
-                ASMLiteGeneratedOwnershipPolicy.IsInjectedRootMenuControl(c, effectiveRootControlName));
-
-            // Check VRC menu control limit (8 max)
-            if (rootMenu.controls.Count >= 8)
+            // Labels do not establish ownership. Check capacity before removing proven generated entries.
+            if (rootMenu.controls.Count(c => !ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(c, avDesc)) >= 8)
             {
-                Debug.LogError($"[ASM-Lite] InjectExpressionMenu: avatar expression menu already has 8 controls. Cannot add {effectiveRootControlName} entry.");
-                return;
+                detail = $"[ASM-Lite] InjectExpressionMenu: avatar expression menu already has 8 controls. Cannot add {effectiveRootControlName} entry.";
+                return false;
             }
+            rootMenu.controls.RemoveAll(c => ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(c, avDesc));
 
             var iconPresets = AssetDatabase.LoadAssetAtPath<Texture2D>(ASMLiteAssetPaths.IconPresets);
             Texture2D effectiveRootControlIcon = ResolveEffectiveRootControlIcon(component, iconPresets);
@@ -2130,6 +2248,7 @@ namespace ASMLite.Editor
 #if ASM_LITE_VERBOSE
             Debug.Log($"[ASM-Lite] InjectExpressionMenu: '{effectiveRootControlName}' entry added to avatar expression menu.");
 #endif
+            return true;
         }
 
         /// <summary>

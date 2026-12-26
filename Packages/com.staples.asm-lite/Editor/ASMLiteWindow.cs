@@ -1,18 +1,11 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Reflection;
-using System.Xml;
 using ASMLite;
 using UnityEditor;
 using UnityEditor.Animations;
 using UnityEditor.PackageManager;
 using UnityEngine;
-using UnityEngine.UIElements;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDK3.Avatars.ScriptableObjects;
 
@@ -68,6 +61,15 @@ namespace ASMLite.Editor
         // Cached component reference: rebuilt when avatar or scene changes.
         private ASMLiteComponent _cachedComponent;
         private ASMLiteInstallationState? _cachedToolState;
+        private ASMLiteParameterBudget? _cachedDisplayBudget;
+        private VRCAvatarDescriptor _displayBudgetAvatar;
+        private ASMLiteComponent _displayBudgetComponent;
+        private VRCExpressionParameters _displayBudgetParameters;
+        private VRCExpressionParameters.Parameter[] _displayBudgetSchema;
+        private int _displayBudgetSlotCount;
+        private bool _displayBudgetUseExclusions;
+        private string[] _displayBudgetExclusions = Array.Empty<string>();
+        private bool _displayBudgetIsUpdating;
 
         // Parameter count returned by the last successful build (post-VRCFury clone).
         // -1 means no build has run yet this session.
@@ -84,48 +86,8 @@ namespace ASMLite.Editor
         [NonSerialized] private AsmLiteWindowAction? _queuedVisibleAutomationAction;
         [NonSerialized] private VRCAvatarDescriptor _queuedVisibleAutomationAvatar;
         [NonSerialized] private bool _queuedVisibleAutomationDispatchPending;
-        [NonSerialized] private string _visibleAutomationOverlayTitle = string.Empty;
-        [NonSerialized] private string _visibleAutomationOverlayStep = string.Empty;
-        [NonSerialized] private int _visibleAutomationOverlayStepIndex;
-        [NonSerialized] private int _visibleAutomationOverlayTotalSteps;
-        [NonSerialized] private VisibleAutomationOverlayState _visibleAutomationOverlayState = VisibleAutomationOverlayState.Running;
-        [NonSerialized] private bool _visibleAutomationOverlayPresentationMode;
-        [NonSerialized] private string[] _visibleAutomationChecklistItems = Array.Empty<string>();
-        [NonSerialized] private VisibleAutomationChecklistItemState[] _visibleAutomationChecklistStates = Array.Empty<VisibleAutomationChecklistItemState>();
-        [NonSerialized] private double[] _visibleAutomationChecklistStateChangedAt = Array.Empty<double>();
-        [NonSerialized] private VisualElement _visibleAutomationOverlayCanvas;
-        [NonSerialized] private VisualElement _visibleAutomationWindowOverlayCanvas;
-        [NonSerialized] private Label _visibleAutomationWindowOverlayFallbackLabel;
-        [NonSerialized] private bool _visibleAutomationPreferScreenAnchoredOverlay = true;
-        [NonSerialized] private bool _visibleAutomationUsingHostWindowFallbackBounds;
-        [NonSerialized] private Rect _visibleAutomationScreenBounds;
-        [NonSerialized] private VisualElement _visibleAutomationStatusPanel;
-        [NonSerialized] private VisualElement _visibleAutomationStatusAccent;
-        [NonSerialized] private Label _visibleAutomationTitleLabel;
-        [NonSerialized] private Label _visibleAutomationMetaLabel;
-        [NonSerialized] private Label _visibleAutomationStepLabel;
-        [NonSerialized] private VisualElement _visibleAutomationBadgeElement;
-        [NonSerialized] private Label _visibleAutomationBadgeLabel;
-        [NonSerialized] private VisualElement _visibleAutomationChecklistPanel;
-        [NonSerialized] private VisualElement _visibleAutomationChecklistAccent;
-        [NonSerialized] private Label _visibleAutomationChecklistTitleLabel;
-        [NonSerialized] private Label _visibleAutomationChecklistMetaLabel;
-        [NonSerialized] private ScrollView _visibleAutomationChecklistScrollView;
-        [NonSerialized] private VisualElement _visibleAutomationChecklistItemsContainer;
-        [NonSerialized] private readonly List<VisibleAutomationChecklistVisualRefs> _visibleAutomationChecklistItemVisuals = new List<VisibleAutomationChecklistVisualRefs>();
-        [NonSerialized] private bool _visibleAutomationCompletionReviewVisible;
-        [NonSerialized] private bool _visibleAutomationCompletionReviewAcknowledged;
-        [NonSerialized] private string _visibleAutomationCompletionReviewTitle = string.Empty;
-        [NonSerialized] private string _visibleAutomationCompletionReviewMessage = string.Empty;
-        [NonSerialized] private VisibleAutomationStatusOverlayWindow _visibleAutomationStatusOverlayWindow;
-        [NonSerialized] private VisibleAutomationChecklistOverlayWindow _visibleAutomationChecklistOverlayWindow;
-        [NonSerialized] private VisibleAutomationCompletionReviewOverlayWindow _visibleAutomationCompletionReviewOverlayWindow;
-        [NonSerialized] private string _visibleAutomationExternalOverlayStatePath = string.Empty;
-        [NonSerialized] private string _visibleAutomationExternalOverlayAckPath = string.Empty;
-        [NonSerialized] private string _visibleAutomationExternalOverlaySessionId = string.Empty;
-        [NonSerialized] private int _visibleAutomationCompletionReviewRequestId;
-        [NonSerialized] private string _visibleAutomationExternalOverlayLastPublishedJson = string.Empty;
-        [NonSerialized] private string _visibleAutomationExternalOverlayLastAckPayload = string.Empty;
+        [NonSerialized] private ASMLiteWindowSmokeCallbacks _smokePresentationCallbacks;
+        internal static Func<ASMLiteWindow, ASMLiteWindowSmokeCallbacks> SmokePresentationFactory;
 
         // ── Install Path Tree ─────────────────────────────────────────────────
 
@@ -281,19 +243,6 @@ namespace ASMLite.Editor
         private const string ClearPresetLabel = "Clear Preset";
         private const string PresetIconFieldLabelFormat = "Preset {0} Icon";
         private const string ClearPresetIconFieldLabel = "Clear Preset Icon";
-        private const float VisibleAutomationScreenOverlayTopMargin = 18f;
-        private const float VisibleAutomationScreenOverlaySideMargin = 18f;
-        private const float VisibleAutomationScreenOverlayBottomMargin = 18f;
-        private const float VisibleAutomationScreenChecklistWidthFactor = 0.25f;
-        private const float VisibleAutomationScreenStatusMaxWidthFactor = 0.46f;
-        private const float VisibleAutomationScreenStatusMinWidth = 420f;
-        private const float VisibleAutomationScreenChecklistMinWidth = 260f;
-        private const float VisibleAutomationScreenStatusHeight = 136f;
-        private const float VisibleAutomationReviewPopupWidth = 440f;
-        private const float VisibleAutomationReviewPopupHeight = 210f;
-        private const float VisibleAutomationChecklistCompactItemHeight = 40f;
-        private const string VisibleAutomationScreenOverlayFallbackText =
-            "Screen-anchored overlay unavailable; using window-hosted overlay bounds.";
         private const string RootMenuFieldLabel = "Root Menu";
         private const string SaveFieldLabel = "Save";
         private const string LoadFieldLabel = "Load";
@@ -334,10 +283,7 @@ namespace ASMLite.Editor
             Undo.undoRedoPerformed += HandleEditorStateChanged;
             EditorApplication.hierarchyChanged += HandleEditorStateChanged;
             EditorApplication.projectChanged += HandleEditorStateChanged;
-            EditorApplication.update += HandleVisibleAutomationOverlayAnimationTick;
-            EnsureVisibleAutomationOverlayVisualTree();
-            RegisterVisibleAutomationOverlayGeometryCallback();
-            RefreshVisibleAutomationOverlayVisuals();
+            ObjectChangeEvents.changesPublished += HandleParameterBudgetObjectChanges;
         }
 
         private void OnDisable()
@@ -345,15 +291,53 @@ namespace ASMLite.Editor
             Undo.undoRedoPerformed -= HandleEditorStateChanged;
             EditorApplication.hierarchyChanged -= HandleEditorStateChanged;
             EditorApplication.projectChanged -= HandleEditorStateChanged;
-            EditorApplication.update -= HandleVisibleAutomationOverlayAnimationTick;
-            UnregisterVisibleAutomationOverlayGeometryCallback();
-            CloseVisibleAutomationOverlayPopupWindows();
+            ObjectChangeEvents.changesPublished -= HandleParameterBudgetObjectChanges;
+            EditorApplication.delayCall -= ExecuteQueuedVisibleAutomationAction;
+            _queuedVisibleAutomationAction = null;
+            _queuedVisibleAutomationAvatar = null;
+            _queuedVisibleAutomationDispatchPending = false;
+            _smokePresentationCallbacks?.Dispose();
+            _smokePresentationCallbacks = null;
         }
 
         private void HandleEditorStateChanged()
         {
             InvalidateCachedEditorState();
             Repaint();
+        }
+
+        private void HandleParameterBudgetObjectChanges(ref ObjectChangeEventStream changes)
+        {
+            for (int i = 0; i < changes.length; i++)
+            {
+                if (changes.GetEventType(i) == ObjectChangeKind.ChangeGameObjectOrComponentProperties)
+                {
+                    changes.GetChangeGameObjectOrComponentPropertiesEvent(i, out var change);
+                    HandleParameterBudgetInputChanged(EditorUtility.InstanceIDToObject(change.instanceId));
+                }
+                else if (changes.GetEventType(i) == ObjectChangeKind.ChangeAssetObjectProperties)
+                {
+                    changes.GetChangeAssetObjectPropertiesEvent(i, out var change);
+                    HandleParameterBudgetInputChanged(EditorUtility.InstanceIDToObject(change.instanceId));
+                }
+            }
+        }
+
+        internal void HandleParameterBudgetInputChanged(UnityEngine.Object changed)
+        {
+            if (!_selectedAvatar || changed == null)
+                return;
+
+            var transform = changed is Component component ? component.transform
+                : changed is GameObject gameObject ? gameObject.transform : null;
+            if ((transform != null && transform.IsChildOf(_selectedAvatar.transform))
+                || changed is VRCExpressionParameters || changed is VRCExpressionsMenu
+                || changed is AnimatorController
+                || (changed is GameObject && EditorUtility.IsPersistent(changed)))
+            {
+                _cachedDisplayBudget = null;
+                Repaint();
+            }
         }
 
         // ── GUI ───────────────────────────────────────────────────────────────
@@ -425,1564 +409,44 @@ namespace ASMLite.Editor
             {
                 EditorGUILayout.EndScrollView();
                 ProcessQueuedVisibleAutomationAction();
-                RefreshVisibleAutomationOverlayVisuals();
+                _smokePresentationCallbacks?.Refresh();
             }
         }
 
-        private sealed class VisibleAutomationChecklistVisualRefs
+        private ASMLiteWindowSmokeCallbacks SmokePresentationCallbacks
         {
-            public VisualElement Root;
-            public VisualElement Accent;
-            public Label Glyph;
-            public Label Text;
-            public VisualElement Badge;
-            public Label BadgeLabel;
-            public Label StepLabel;
-        }
-
-        private void EnsureVisibleAutomationOverlayVisualTree()
-        {
-            if (rootVisualElement == null)
-                return;
-
-            bool needsFullRebuild = false;
-            if (_visibleAutomationOverlayCanvas == null || _visibleAutomationOverlayCanvas.parent != rootVisualElement)
-                needsFullRebuild = true;
-            else if (_visibleAutomationWindowOverlayCanvas == null || _visibleAutomationWindowOverlayCanvas.parent != rootVisualElement)
-                needsFullRebuild = true;
-
-            if (!needsFullRebuild)
-                return;
-
-            _visibleAutomationOverlayCanvas?.RemoveFromHierarchy();
-            _visibleAutomationWindowOverlayCanvas?.RemoveFromHierarchy();
-            _visibleAutomationChecklistItemVisuals.Clear();
-            _visibleAutomationChecklistScrollView = null;
-            _visibleAutomationWindowOverlayFallbackLabel = null;
-
-            _visibleAutomationWindowOverlayCanvas = new VisualElement
+            get
             {
-                name = "asm-lite-visible-automation-window-overlay-canvas",
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationWindowOverlayCanvas.style.position = Position.Absolute;
-            _visibleAutomationWindowOverlayCanvas.style.left = 0f;
-            _visibleAutomationWindowOverlayCanvas.style.top = 0f;
-            _visibleAutomationWindowOverlayCanvas.style.right = 0f;
-            _visibleAutomationWindowOverlayCanvas.style.bottom = 0f;
-            _visibleAutomationWindowOverlayCanvas.style.display = DisplayStyle.None;
-
-            _visibleAutomationWindowOverlayFallbackLabel = new Label(VisibleAutomationScreenOverlayFallbackText)
-            {
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationWindowOverlayFallbackLabel.style.position = Position.Absolute;
-            _visibleAutomationWindowOverlayFallbackLabel.style.left = 12f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.bottom = 12f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.paddingLeft = 10f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.paddingRight = 10f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.paddingTop = 6f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.paddingBottom = 6f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.backgroundColor = new Color(0.16f, 0.10f, 0.04f, 0.92f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.color = new Color(1f, 0.92f, 0.72f, 1f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderBottomWidth = 1f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderLeftWidth = 1f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderRightWidth = 1f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderTopWidth = 1f;
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderBottomColor = new Color(0.72f, 0.48f, 0.16f, 0.95f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderLeftColor = new Color(0.72f, 0.48f, 0.16f, 0.95f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderRightColor = new Color(0.72f, 0.48f, 0.16f, 0.95f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.borderTopColor = new Color(0.72f, 0.48f, 0.16f, 0.95f);
-            _visibleAutomationWindowOverlayFallbackLabel.style.fontSize = 10;
-            _visibleAutomationWindowOverlayFallbackLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
-            _visibleAutomationWindowOverlayFallbackLabel.style.display = DisplayStyle.None;
-            _visibleAutomationWindowOverlayCanvas.Add(_visibleAutomationWindowOverlayFallbackLabel);
-            rootVisualElement.Add(_visibleAutomationWindowOverlayCanvas);
-
-            _visibleAutomationOverlayCanvas = new VisualElement
-            {
-                name = "asm-lite-visible-automation-overlay-canvas",
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationOverlayCanvas.style.position = Position.Absolute;
-            _visibleAutomationOverlayCanvas.style.left = 0f;
-            _visibleAutomationOverlayCanvas.style.top = 0f;
-            _visibleAutomationOverlayCanvas.style.right = 0f;
-            _visibleAutomationOverlayCanvas.style.bottom = 0f;
-            _visibleAutomationOverlayCanvas.style.display = DisplayStyle.None;
-
-            _visibleAutomationStatusPanel = new VisualElement
-            {
-                name = "asm-lite-visible-automation-status-panel",
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationStatusPanel.style.position = Position.Absolute;
-            _visibleAutomationStatusPanel.style.display = DisplayStyle.None;
-            _visibleAutomationStatusPanel.style.flexDirection = FlexDirection.Column;
-            _visibleAutomationStatusPanel.style.overflow = Overflow.Hidden;
-
-            _visibleAutomationStatusAccent = new VisualElement { pickingMode = PickingMode.Ignore };
-            _visibleAutomationStatusAccent.style.height = 4f;
-            _visibleAutomationStatusAccent.style.flexShrink = 0f;
-            _visibleAutomationStatusPanel.Add(_visibleAutomationStatusAccent);
-
-            var statusBody = new VisualElement { pickingMode = PickingMode.Ignore };
-            statusBody.style.flexDirection = FlexDirection.Column;
-            statusBody.style.flexGrow = 1f;
-            statusBody.style.paddingLeft = 16f;
-            statusBody.style.paddingRight = 16f;
-            statusBody.style.paddingTop = 14f;
-            statusBody.style.paddingBottom = 14f;
-            _visibleAutomationStatusPanel.Add(statusBody);
-
-            var statusHeaderRow = new VisualElement { pickingMode = PickingMode.Ignore };
-            statusHeaderRow.style.flexDirection = FlexDirection.Row;
-            statusHeaderRow.style.alignItems = Align.FlexStart;
-            statusHeaderRow.style.flexShrink = 0f;
-            statusBody.Add(statusHeaderRow);
-
-            var statusTitleColumn = new VisualElement { pickingMode = PickingMode.Ignore };
-            statusTitleColumn.style.flexDirection = FlexDirection.Column;
-            statusTitleColumn.style.flexGrow = 1f;
-            statusTitleColumn.style.marginRight = 12f;
-            statusHeaderRow.Add(statusTitleColumn);
-
-            _visibleAutomationTitleLabel = new Label { pickingMode = PickingMode.Ignore };
-            _visibleAutomationTitleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-            _visibleAutomationTitleLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            _visibleAutomationTitleLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
-            statusTitleColumn.Add(_visibleAutomationTitleLabel);
-
-            _visibleAutomationMetaLabel = new Label { pickingMode = PickingMode.Ignore };
-            _visibleAutomationMetaLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            _visibleAutomationMetaLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
-            statusTitleColumn.Add(_visibleAutomationMetaLabel);
-
-            _visibleAutomationBadgeElement = new VisualElement { pickingMode = PickingMode.Ignore };
-            _visibleAutomationBadgeElement.style.minWidth = 96f;
-            _visibleAutomationBadgeElement.style.height = 22f;
-            _visibleAutomationBadgeElement.style.justifyContent = Justify.Center;
-            _visibleAutomationBadgeElement.style.alignItems = Align.Center;
-            _visibleAutomationBadgeElement.style.paddingLeft = 10f;
-            _visibleAutomationBadgeElement.style.paddingRight = 10f;
-            _visibleAutomationBadgeElement.style.flexShrink = 0f;
-            statusHeaderRow.Add(_visibleAutomationBadgeElement);
-
-            _visibleAutomationBadgeLabel = new Label { pickingMode = PickingMode.Ignore };
-            _visibleAutomationBadgeLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-            _visibleAutomationBadgeLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            _visibleAutomationBadgeLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
-            _visibleAutomationBadgeElement.Add(_visibleAutomationBadgeLabel);
-
-            _visibleAutomationStepLabel = new Label { pickingMode = PickingMode.Ignore };
-            _visibleAutomationStepLabel.style.whiteSpace = WhiteSpace.Normal;
-            _visibleAutomationStepLabel.style.unityTextAlign = TextAnchor.UpperLeft;
-            _visibleAutomationStepLabel.style.marginTop = 12f;
-            _visibleAutomationStepLabel.style.flexGrow = 1f;
-            statusBody.Add(_visibleAutomationStepLabel);
-
-            _visibleAutomationChecklistPanel = new VisualElement
-            {
-                name = "asm-lite-visible-automation-checklist-panel",
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationChecklistPanel.style.position = Position.Absolute;
-            _visibleAutomationChecklistPanel.style.display = DisplayStyle.None;
-            _visibleAutomationChecklistPanel.style.flexDirection = FlexDirection.Column;
-            _visibleAutomationChecklistPanel.style.overflow = Overflow.Hidden;
-
-            _visibleAutomationChecklistAccent = new VisualElement { pickingMode = PickingMode.Ignore };
-            _visibleAutomationChecklistAccent.style.height = 5f;
-            _visibleAutomationChecklistAccent.style.flexShrink = 0f;
-            _visibleAutomationChecklistPanel.Add(_visibleAutomationChecklistAccent);
-
-            var checklistBody = new VisualElement { pickingMode = PickingMode.Ignore };
-            checklistBody.style.flexDirection = FlexDirection.Column;
-            checklistBody.style.flexGrow = 1f;
-            checklistBody.style.paddingLeft = 16f;
-            checklistBody.style.paddingRight = 16f;
-            checklistBody.style.paddingTop = 16f;
-            checklistBody.style.paddingBottom = 16f;
-            _visibleAutomationChecklistPanel.Add(checklistBody);
-
-            _visibleAutomationChecklistTitleLabel = new Label("Visible Smoke Checklist") { pickingMode = PickingMode.Ignore };
-            _visibleAutomationChecklistTitleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-            _visibleAutomationChecklistTitleLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            _visibleAutomationChecklistTitleLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
-            checklistBody.Add(_visibleAutomationChecklistTitleLabel);
-
-            _visibleAutomationChecklistMetaLabel = new Label { pickingMode = PickingMode.Ignore };
-            _visibleAutomationChecklistMetaLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            _visibleAutomationChecklistMetaLabel.style.unityTextAlign = TextAnchor.MiddleLeft;
-            _visibleAutomationChecklistMetaLabel.style.marginTop = 2f;
-            checklistBody.Add(_visibleAutomationChecklistMetaLabel);
-
-            _visibleAutomationChecklistScrollView = new ScrollView(ScrollViewMode.Vertical)
-            {
-                pickingMode = PickingMode.Ignore,
-            };
-            _visibleAutomationChecklistScrollView.style.flexGrow = 1f;
-            _visibleAutomationChecklistScrollView.style.marginTop = 12f;
-            _visibleAutomationChecklistScrollView.style.paddingRight = 2f;
-            _visibleAutomationChecklistScrollView.verticalScrollerVisibility = ScrollerVisibility.AlwaysVisible;
-            _visibleAutomationChecklistScrollView.horizontalScrollerVisibility = ScrollerVisibility.Hidden;
-            checklistBody.Add(_visibleAutomationChecklistScrollView);
-
-            _visibleAutomationChecklistItemsContainer = new VisualElement { pickingMode = PickingMode.Ignore };
-            _visibleAutomationChecklistItemsContainer.style.flexDirection = FlexDirection.Column;
-            _visibleAutomationChecklistItemsContainer.style.flexGrow = 1f;
-            _visibleAutomationChecklistScrollView.Add(_visibleAutomationChecklistItemsContainer);
-
-            _visibleAutomationOverlayCanvas.Add(_visibleAutomationStatusPanel);
-            _visibleAutomationOverlayCanvas.Add(_visibleAutomationChecklistPanel);
-            rootVisualElement.Add(_visibleAutomationOverlayCanvas);
-            _visibleAutomationWindowOverlayCanvas.BringToFront();
-            _visibleAutomationOverlayCanvas.BringToFront();
-        }
-
-        private void RegisterVisibleAutomationOverlayGeometryCallback()
-        {
-            if (rootVisualElement == null)
-                return;
-
-            rootVisualElement.UnregisterCallback<GeometryChangedEvent>(HandleVisibleAutomationOverlayGeometryChanged);
-            rootVisualElement.RegisterCallback<GeometryChangedEvent>(HandleVisibleAutomationOverlayGeometryChanged);
-        }
-
-        private void UnregisterVisibleAutomationOverlayGeometryCallback()
-        {
-            rootVisualElement?.UnregisterCallback<GeometryChangedEvent>(HandleVisibleAutomationOverlayGeometryChanged);
-        }
-
-        private void HandleVisibleAutomationOverlayGeometryChanged(GeometryChangedEvent _)
-        {
-            RefreshVisibleAutomationOverlayVisuals();
-        }
-
-        private void HandleVisibleAutomationOverlayAnimationTick()
-        {
-            UpdateVisibleAutomationCompletionReviewState();
-
-            if (!HasAnyVisibleAutomationOverlay())
-                return;
-
-            if (ShouldAnimateVisibleAutomationOverlay() || NeedsVisibleAutomationOverlayHostResync())
-                RefreshVisibleAutomationOverlayVisuals();
-        }
-
-        private bool HasAnyVisibleAutomationOverlay()
-        {
-            return !string.IsNullOrWhiteSpace(_visibleAutomationOverlayStep)
-                || HasVisibleAutomationChecklist()
-                || _visibleAutomationCompletionReviewVisible;
-        }
-
-        private bool NeedsVisibleAutomationOverlayHostResync()
-        {
-            if (!HasAnyVisibleAutomationOverlay())
-                return false;
-
-            if (!string.IsNullOrWhiteSpace(_visibleAutomationOverlayStep)
-                && _visibleAutomationStatusOverlayWindow == null)
-                return true;
-
-            if (HasVisibleAutomationChecklist()
-                && _visibleAutomationChecklistOverlayWindow == null)
-                return true;
-
-            if (_visibleAutomationCompletionReviewVisible
-                && _visibleAutomationCompletionReviewOverlayWindow == null)
-                return true;
-
-            return false;
-        }
-
-        private bool RefreshVisibleAutomationOverlayVisuals()
-        {
-            bool hasStatusOverlay = !string.IsNullOrWhiteSpace(_visibleAutomationOverlayStep);
-            bool hasChecklistOverlay = HasVisibleAutomationChecklist();
-            bool hasCompletionReview = _visibleAutomationCompletionReviewVisible;
-            bool hasAnyOverlay = hasStatusOverlay || hasChecklistOverlay || hasCompletionReview;
-
-            SyncVisibleAutomationExternalOverlayState(hasAnyOverlay);
-            if (UsesExternalVisibleAutomationOverlay())
-            {
-                CloseVisibleAutomationOverlayPopupWindows();
-                return false;
-            }
-
-            if (!hasAnyOverlay)
-            {
-                CloseVisibleAutomationOverlayPopupWindows();
-                return false;
-            }
-
-            // Visible smoke uses detached auxiliary windows as its single hosting model.
-            // If monitor detection cannot resolve native display bounds, those windows still
-            // stay detached and fall back to the owner window's screen rect for anchoring.
-            if (Application.isBatchMode || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
-            {
-                CloseVisibleAutomationOverlayPopupWindows();
-                return false;
-            }
-
-            if (hasStatusOverlay || hasChecklistOverlay)
-                TrySyncVisibleAutomationOverlayPopupWindows(hasStatusOverlay, hasChecklistOverlay);
-            else
-                CloseVisibleAutomationStatusOverlayWindow();
-
-            SyncVisibleAutomationCompletionReviewOverlayWindow();
-            return true;
-        }
-
-        private bool UsesExternalVisibleAutomationOverlay()
-        {
-            return !string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlayStatePath);
-        }
-
-        private void SyncVisibleAutomationExternalOverlayState(bool hasAnyOverlay)
-        {
-            if (!UsesExternalVisibleAutomationOverlay())
-                return;
-
-            var document = new VisibleAutomationExternalOverlayStateDocument
-            {
-                sessionId = _visibleAutomationExternalOverlaySessionId,
-                sessionActive = hasAnyOverlay,
-                presentationMode = _visibleAutomationOverlayPresentationMode,
-                title = _visibleAutomationOverlayTitle ?? string.Empty,
-                step = _visibleAutomationOverlayStep ?? string.Empty,
-                stepIndex = _visibleAutomationOverlayStepIndex,
-                totalSteps = _visibleAutomationOverlayTotalSteps,
-                state = _visibleAutomationOverlayState.ToString(),
-                checklist = BuildVisibleAutomationExternalOverlayChecklist(),
-                completionReviewVisible = _visibleAutomationCompletionReviewVisible,
-                completionReviewRequestId = _visibleAutomationCompletionReviewRequestId,
-                completionReviewTitle = _visibleAutomationCompletionReviewTitle ?? string.Empty,
-                completionReviewMessage = _visibleAutomationCompletionReviewMessage ?? string.Empty,
-                completionReviewAcknowledged = _visibleAutomationCompletionReviewAcknowledged,
-                updatedUtcTicks = DateTime.UtcNow.Ticks,
-            };
-
-            string json = JsonUtility.ToJson(document, true);
-            if (string.Equals(json, _visibleAutomationExternalOverlayLastPublishedJson, StringComparison.Ordinal))
-                return;
-
-            TryWriteVisibleAutomationExternalOverlayStateFile(json);
-            _visibleAutomationExternalOverlayLastPublishedJson = json;
-        }
-
-        private VisibleAutomationExternalOverlayChecklistItem[] BuildVisibleAutomationExternalOverlayChecklist()
-        {
-            if (!HasVisibleAutomationChecklist())
-                return Array.Empty<VisibleAutomationExternalOverlayChecklistItem>();
-
-            var checklist = new VisibleAutomationExternalOverlayChecklistItem[_visibleAutomationChecklistItems.Length];
-            for (int i = 0; i < _visibleAutomationChecklistItems.Length; i++)
-            {
-                checklist[i] = new VisibleAutomationExternalOverlayChecklistItem
+                if (_smokePresentationCallbacks == null)
                 {
-                    text = _visibleAutomationChecklistItems[i] ?? string.Empty,
-                    state = i < _visibleAutomationChecklistStates.Length
-                        ? _visibleAutomationChecklistStates[i].ToString()
-                        : VisibleAutomationChecklistItemState.Pending.ToString(),
-                };
-            }
-
-            return checklist;
-        }
-
-        private void TryWriteVisibleAutomationExternalOverlayStateFile(string json)
-        {
-            if (string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlayStatePath))
-                return;
-
-            try
-            {
-                string directory = Path.GetDirectoryName(_visibleAutomationExternalOverlayStatePath);
-                if (!string.IsNullOrWhiteSpace(directory))
-                    Directory.CreateDirectory(directory);
-
-                File.WriteAllText(_visibleAutomationExternalOverlayStatePath, json, Encoding.UTF8);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ASM-Lite] Failed to write visible automation external overlay state: {ex.Message}");
-            }
-        }
-
-        private void DeleteVisibleAutomationExternalOverlayAckFile()
-        {
-            if (string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlayAckPath))
-                return;
-
-            try
-            {
-                if (File.Exists(_visibleAutomationExternalOverlayAckPath))
-                    File.Delete(_visibleAutomationExternalOverlayAckPath);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ASM-Lite] Failed to clear visible automation external overlay acknowledgement file: {ex.Message}");
-            }
-        }
-
-        private bool TryConsumeVisibleAutomationExternalOverlayAcknowledgement()
-        {
-            if (!_visibleAutomationCompletionReviewVisible
-                || !UsesExternalVisibleAutomationOverlay()
-                || string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlayAckPath)
-                || !File.Exists(_visibleAutomationExternalOverlayAckPath))
-            {
-                return false;
-            }
-
-            try
-            {
-                string json = File.ReadAllText(_visibleAutomationExternalOverlayAckPath);
-                if (string.IsNullOrWhiteSpace(json)
-                    || string.Equals(json, _visibleAutomationExternalOverlayLastAckPayload, StringComparison.Ordinal))
-                {
-                    return false;
+                    if (SmokePresentationFactory == null)
+                        throw new InvalidOperationException("Visible automation requires the optional ASM-Lite smoke host.");
+                    _smokePresentationCallbacks = SmokePresentationFactory(this);
                 }
-
-                _visibleAutomationExternalOverlayLastAckPayload = json;
-                var acknowledgement = JsonUtility.FromJson<VisibleAutomationExternalOverlayAckDocument>(json);
-                if (acknowledgement == null
-                    || !acknowledgement.acknowledged
-                    || !string.Equals(acknowledgement.sessionId, _visibleAutomationExternalOverlaySessionId, StringComparison.Ordinal)
-                    || acknowledgement.completionReviewRequestId != _visibleAutomationCompletionReviewRequestId)
-                {
-                    return false;
-                }
-
-                DeleteVisibleAutomationExternalOverlayAckFile();
-                AcknowledgeVisibleAutomationCompletionReview();
-                return true;
+                return _smokePresentationCallbacks;
             }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ASM-Lite] Failed to read visible automation external overlay acknowledgement: {ex.Message}");
-                return false;
-            }
-        }
-
-        private void UpdateVisibleAutomationStatusPanelGeometry(Rect? explicitStatusRect, Rect? checklistRect, float overlayMargin)
-        {
-            if (explicitStatusRect.HasValue)
-            {
-                Rect rect = explicitStatusRect.Value;
-                SetVisualElementRect(_visibleAutomationStatusPanel, rect.x, rect.y, rect.width, rect.height);
-                return;
-            }
-
-            bool presentationMode = _visibleAutomationOverlayPresentationMode;
-            float overlayHeight = presentationMode ? 132f : 102f;
-            float availableLeftWidth = checklistRect.HasValue
-                ? Mathf.Max(220f, checklistRect.Value.x - overlayMargin * 2f)
-                : Mathf.Max(220f, position.width - overlayMargin * 2f);
-            float preferredWidth = presentationMode
-                ? Mathf.Max(420f, availableLeftWidth * 0.68f)
-                : 360f;
-            float width = Mathf.Min(preferredWidth, availableLeftWidth);
-            float x = overlayMargin + Mathf.Max(0f, (availableLeftWidth - width) * 0.5f);
-            float y = overlayMargin;
-
-            SetVisualElementRect(_visibleAutomationStatusPanel, x, y, width, overlayHeight);
-        }
-
-        private void UpdateVisibleAutomationStatusPanelContent()
-        {
-            GetVisibleAutomationOverlayPalette(
-                _visibleAutomationOverlayState,
-                out Color accentColor,
-                out Color backgroundColor,
-                out Color borderColor,
-                out Color badgeColor,
-                out Color badgeTextColor);
-
-            bool presentationMode = _visibleAutomationOverlayPresentationMode;
-            _visibleAutomationStatusPanel.style.backgroundColor = backgroundColor;
-            SetVisualElementBorder(_visibleAutomationStatusPanel, borderColor);
-            _visibleAutomationStatusAccent.style.backgroundColor = accentColor;
-
-            string title = string.IsNullOrWhiteSpace(_visibleAutomationOverlayTitle)
-                ? "ASM-Lite visible smoke test"
-                : _visibleAutomationOverlayTitle;
-            _visibleAutomationTitleLabel.text = title;
-            _visibleAutomationTitleLabel.style.fontSize = presentationMode ? 15 : 12;
-            _visibleAutomationTitleLabel.style.color = Color.white;
-
-            string metaText = BuildVisibleAutomationOverlayMetaText();
-            _visibleAutomationMetaLabel.text = metaText;
-            _visibleAutomationMetaLabel.style.display = string.IsNullOrEmpty(metaText) ? DisplayStyle.None : DisplayStyle.Flex;
-            _visibleAutomationMetaLabel.style.fontSize = presentationMode ? 11 : 10;
-            _visibleAutomationMetaLabel.style.color = new Color(0.74f, 0.82f, 0.91f, 0.96f);
-
-            _visibleAutomationStepLabel.text = _visibleAutomationOverlayStep;
-            _visibleAutomationStepLabel.style.fontSize = presentationMode ? 16 : 12;
-            _visibleAutomationStepLabel.style.color = new Color(0.95f, 0.97f, 0.99f, 1f);
-
-            _visibleAutomationBadgeElement.style.backgroundColor = badgeColor;
-            _visibleAutomationBadgeLabel.text = GetVisibleAutomationOverlayStatusLabel(_visibleAutomationOverlayState);
-            _visibleAutomationBadgeLabel.style.fontSize = presentationMode ? 11 : 10;
-            _visibleAutomationBadgeLabel.style.color = badgeTextColor;
-        }
-
-        private void UpdateVisibleAutomationChecklistPanelGeometry(Rect overlayRect)
-        {
-            SetVisualElementRect(_visibleAutomationChecklistPanel, overlayRect.x, overlayRect.y, overlayRect.width, overlayRect.height);
-        }
-
-        private void UpdateVisibleAutomationChecklistPanelContent()
-        {
-            bool presentationMode = _visibleAutomationOverlayPresentationMode;
-            int totalItems = _visibleAutomationChecklistItems.Length;
-            int completedItems = CountChecklistItemsWithState(VisibleAutomationChecklistItemState.Completed);
-
-            _visibleAutomationChecklistPanel.style.backgroundColor = new Color(0.05f, 0.07f, 0.09f, 0.96f);
-            SetVisualElementBorder(_visibleAutomationChecklistPanel, new Color(0.14f, 0.39f, 0.43f, 0.96f));
-            _visibleAutomationChecklistAccent.style.backgroundColor = new Color(0.18f, 0.65f, 0.70f, 1f);
-
-            _visibleAutomationChecklistTitleLabel.text = "Visible Smoke Checklist";
-            _visibleAutomationChecklistTitleLabel.style.fontSize = presentationMode ? 14 : 12;
-            _visibleAutomationChecklistTitleLabel.style.color = Color.white;
-
-            _visibleAutomationChecklistMetaLabel.text = $"Completed {completedItems}/{totalItems} • Right-side execution checklist";
-            _visibleAutomationChecklistMetaLabel.style.fontSize = presentationMode ? 11 : 10;
-            _visibleAutomationChecklistMetaLabel.style.color = new Color(0.76f, 0.84f, 0.92f, 0.95f);
-
-            if (_visibleAutomationChecklistScrollView != null)
-                _visibleAutomationChecklistScrollView.style.marginTop = presentationMode ? 14f : 12f;
-
-            EnsureVisibleAutomationChecklistVisualCount(totalItems);
-            double now = EditorApplication.timeSinceStartup;
-            for (int i = 0; i < totalItems; i++)
-                UpdateVisibleAutomationChecklistItemVisual(_visibleAutomationChecklistItemVisuals[i], i, now, totalItems);
-        }
-
-        private void EnsureVisibleAutomationChecklistVisualCount(int totalItems)
-        {
-            if (_visibleAutomationChecklistItemsContainer == null)
-                return;
-
-            while (_visibleAutomationChecklistItemVisuals.Count > totalItems)
-            {
-                int lastIndex = _visibleAutomationChecklistItemVisuals.Count - 1;
-                _visibleAutomationChecklistItemVisuals[lastIndex].Root.RemoveFromHierarchy();
-                _visibleAutomationChecklistItemVisuals.RemoveAt(lastIndex);
-            }
-
-            while (_visibleAutomationChecklistItemVisuals.Count < totalItems)
-            {
-                int itemIndex = _visibleAutomationChecklistItemVisuals.Count;
-                var refs = CreateVisibleAutomationChecklistVisual();
-                _visibleAutomationChecklistItemsContainer.Add(refs.Root);
-                _visibleAutomationChecklistItemVisuals.Add(refs);
-            }
-        }
-
-        private VisibleAutomationChecklistVisualRefs CreateVisibleAutomationChecklistVisual()
-        {
-            var refs = new VisibleAutomationChecklistVisualRefs();
-
-            refs.Root = new VisualElement { pickingMode = PickingMode.Ignore };
-            refs.Root.style.flexDirection = FlexDirection.Row;
-            refs.Root.style.alignItems = Align.Stretch;
-            refs.Root.style.flexGrow = 1f;
-            refs.Root.style.minHeight = VisibleAutomationChecklistCompactItemHeight;
-            refs.Root.style.marginBottom = 6f;
-            refs.Root.style.overflow = Overflow.Hidden;
-
-            refs.Accent = new VisualElement { pickingMode = PickingMode.Ignore };
-            refs.Accent.style.width = 4f;
-            refs.Accent.style.flexShrink = 0f;
-            refs.Root.Add(refs.Accent);
-
-            var content = new VisualElement { pickingMode = PickingMode.Ignore };
-            content.style.flexDirection = FlexDirection.Column;
-            content.style.flexGrow = 1f;
-            content.style.paddingLeft = 10f;
-            content.style.paddingRight = 10f;
-            content.style.paddingTop = 8f;
-            content.style.paddingBottom = 6f;
-            refs.Root.Add(content);
-
-            var topRow = new VisualElement { pickingMode = PickingMode.Ignore };
-            topRow.style.flexDirection = FlexDirection.Row;
-            topRow.style.alignItems = Align.FlexStart;
-            topRow.style.flexGrow = 1f;
-            content.Add(topRow);
-
-            refs.Glyph = new Label { pickingMode = PickingMode.Ignore };
-            refs.Glyph.style.width = 24f;
-            refs.Glyph.style.minWidth = 24f;
-            refs.Glyph.style.marginRight = 6f;
-            refs.Glyph.style.unityFontStyleAndWeight = FontStyle.Bold;
-            refs.Glyph.style.unityTextAlign = TextAnchor.UpperCenter;
-            refs.Glyph.style.whiteSpace = WhiteSpace.NoWrap;
-            topRow.Add(refs.Glyph);
-
-            refs.Text = new Label { pickingMode = PickingMode.Ignore };
-            refs.Text.style.flexGrow = 1f;
-            refs.Text.style.whiteSpace = WhiteSpace.Normal;
-            refs.Text.style.unityTextAlign = TextAnchor.UpperLeft;
-            refs.Text.style.marginRight = 8f;
-            topRow.Add(refs.Text);
-
-            refs.Badge = new VisualElement { pickingMode = PickingMode.Ignore };
-            refs.Badge.style.minWidth = 60f;
-            refs.Badge.style.height = 20f;
-            refs.Badge.style.justifyContent = Justify.Center;
-            refs.Badge.style.alignItems = Align.Center;
-            refs.Badge.style.paddingLeft = 8f;
-            refs.Badge.style.paddingRight = 8f;
-            refs.Badge.style.flexShrink = 0f;
-            topRow.Add(refs.Badge);
-
-            refs.BadgeLabel = new Label { pickingMode = PickingMode.Ignore };
-            refs.BadgeLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-            refs.BadgeLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
-            refs.BadgeLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            refs.Badge.Add(refs.BadgeLabel);
-
-            refs.StepLabel = new Label { pickingMode = PickingMode.Ignore };
-            refs.StepLabel.style.marginTop = 4f;
-            refs.StepLabel.style.whiteSpace = WhiteSpace.NoWrap;
-            refs.StepLabel.style.unityTextAlign = TextAnchor.LowerLeft;
-            content.Add(refs.StepLabel);
-
-            return refs;
-        }
-
-        private void UpdateVisibleAutomationChecklistItemVisual(VisibleAutomationChecklistVisualRefs refs, int itemIndex, double now, int totalItems)
-        {
-            string itemLabel = _visibleAutomationChecklistItems[itemIndex];
-            var itemState = _visibleAutomationChecklistStates[itemIndex];
-            double changedAt = itemIndex < _visibleAutomationChecklistStateChangedAt.Length
-                ? _visibleAutomationChecklistStateChangedAt[itemIndex]
-                : now;
-            double stateAgeSeconds = Mathf.Max(0f, (float)(now - changedAt));
-
-            GetVisibleAutomationChecklistItemPalette(
-                itemState,
-                stateAgeSeconds,
-                now,
-                _visibleAutomationOverlayPresentationMode,
-                out Color backgroundColor,
-                out Color borderColor,
-                out Color accentColor,
-                out Color textColor,
-                out Color badgeColor,
-                out Color badgeTextColor,
-                out Color glyphColor);
-
-            refs.Root.style.backgroundColor = backgroundColor;
-            SetVisualElementBorder(refs.Root, borderColor);
-            refs.Root.style.minHeight = _visibleAutomationOverlayPresentationMode ? 48f : VisibleAutomationChecklistCompactItemHeight;
-            refs.Root.style.marginBottom = itemIndex < totalItems - 1 ? 6f : 0f;
-            refs.Accent.style.backgroundColor = accentColor;
-            refs.Glyph.text = GetVisibleAutomationChecklistItemGlyph(itemState);
-            refs.Glyph.style.fontSize = _visibleAutomationOverlayPresentationMode ? 18 : 16;
-            refs.Glyph.style.color = glyphColor;
-
-            refs.Text.text = itemLabel;
-            refs.Text.style.fontSize = _visibleAutomationOverlayPresentationMode ? 13 : 12;
-            refs.Text.style.color = textColor;
-
-            refs.Badge.style.backgroundColor = badgeColor;
-            refs.BadgeLabel.text = GetVisibleAutomationChecklistItemStatusLabel(itemState);
-            refs.BadgeLabel.style.fontSize = _visibleAutomationOverlayPresentationMode ? 10 : 9;
-            refs.BadgeLabel.style.color = badgeTextColor;
-
-            refs.StepLabel.text = $"Step {itemIndex + 1}";
-            refs.StepLabel.style.fontSize = _visibleAutomationOverlayPresentationMode ? 10 : 9;
-            refs.StepLabel.style.color = new Color(0.72f, 0.78f, 0.86f, 0.92f);
-        }
-
-        private static void SetVisualElementRect(VisualElement element, float x, float y, float width, float height)
-        {
-            if (element == null)
-                return;
-
-            element.style.left = x;
-            element.style.top = y;
-            element.style.width = width;
-            element.style.height = height;
-        }
-
-        private static void SetVisualElementBorder(VisualElement element, Color color, float width = 1f)
-        {
-            if (element == null)
-                return;
-
-            element.style.borderLeftWidth = width;
-            element.style.borderRightWidth = width;
-            element.style.borderTopWidth = width;
-            element.style.borderBottomWidth = width;
-            element.style.borderLeftColor = color;
-            element.style.borderRightColor = color;
-            element.style.borderTopColor = color;
-            element.style.borderBottomColor = color;
-        }
-
-        private bool TrySyncVisibleAutomationOverlayPopupWindows(bool hasStatusOverlay, bool hasChecklistOverlay)
-        {
-            if (Application.isBatchMode || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
-            {
-                CloseVisibleAutomationOverlayPopupWindows();
-                return false;
-            }
-
-            if (!TryGetVisibleAutomationScreenOverlayRects(out Rect? statusRect, out Rect? checklistRect)
-                || !statusRect.HasValue
-                || !checklistRect.HasValue)
-            {
-                CloseVisibleAutomationOverlayPopupWindows();
-                return false;
-            }
-
-            if (hasStatusOverlay)
-            {
-                if (_visibleAutomationStatusOverlayWindow == null)
-                    _visibleAutomationStatusOverlayWindow = VisibleAutomationStatusOverlayWindow.Create(this);
-
-                _visibleAutomationStatusOverlayWindow.SyncFromOwner(this, statusRect.Value);
-            }
-            else
-            {
-                CloseVisibleAutomationStatusOverlayWindow();
-            }
-
-            if (hasChecklistOverlay)
-            {
-                if (_visibleAutomationChecklistOverlayWindow == null)
-                    _visibleAutomationChecklistOverlayWindow = VisibleAutomationChecklistOverlayWindow.Create(this);
-
-                _visibleAutomationChecklistOverlayWindow.SyncFromOwner(this, checklistRect.Value);
-            }
-            else
-            {
-                CloseVisibleAutomationChecklistOverlayWindow();
-            }
-
-            return true;
-        }
-
-        private void SyncVisibleAutomationCompletionReviewOverlayWindow()
-        {
-            if (!_visibleAutomationCompletionReviewVisible)
-            {
-                CloseVisibleAutomationCompletionReviewOverlayWindow();
-                return;
-            }
-
-            if (Application.isBatchMode || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
-            {
-                CloseVisibleAutomationCompletionReviewOverlayWindow();
-                return;
-            }
-
-            if (!TryGetVisibleAutomationCompletionReviewOverlayRect(out Rect reviewRect))
-            {
-                CloseVisibleAutomationCompletionReviewOverlayWindow();
-                return;
-            }
-
-            if (_visibleAutomationCompletionReviewOverlayWindow == null)
-                _visibleAutomationCompletionReviewOverlayWindow = VisibleAutomationCompletionReviewOverlayWindow.Create(this);
-
-            _visibleAutomationCompletionReviewOverlayWindow.SyncFromOwner(this, reviewRect);
-        }
-
-        private void CloseVisibleAutomationOverlayPopupWindows()
-        {
-            CloseVisibleAutomationStatusOverlayWindow();
-            CloseVisibleAutomationChecklistOverlayWindow();
-            CloseVisibleAutomationCompletionReviewOverlayWindow();
-        }
-
-        private void CloseVisibleAutomationStatusOverlayWindow()
-        {
-            if (_visibleAutomationStatusOverlayWindow == null)
-                return;
-
-            _visibleAutomationStatusOverlayWindow.Close();
-            _visibleAutomationStatusOverlayWindow = null;
-        }
-
-        private void CloseVisibleAutomationChecklistOverlayWindow()
-        {
-            if (_visibleAutomationChecklistOverlayWindow == null)
-                return;
-
-            _visibleAutomationChecklistOverlayWindow.Close();
-            _visibleAutomationChecklistOverlayWindow = null;
-        }
-
-        private void CloseVisibleAutomationCompletionReviewOverlayWindow()
-        {
-            if (_visibleAutomationCompletionReviewOverlayWindow == null)
-                return;
-
-            _visibleAutomationCompletionReviewOverlayWindow.Close();
-            _visibleAutomationCompletionReviewOverlayWindow = null;
-        }
-
-        private Rect GetVisibleAutomationChecklistOverlayRect(float overlayMargin)
-        {
-            float x = Mathf.Clamp(position.width * 0.75f, overlayMargin + 220f, Mathf.Max(overlayMargin + 220f, position.width - 280f));
-            float width = Mathf.Max(220f, position.width - x - overlayMargin);
-            float height = Mathf.Max(220f, position.height - overlayMargin * 2f);
-            return new Rect(x, overlayMargin, width, height);
-        }
-
-        private bool TryGetVisibleAutomationScreenOverlayRects(out Rect? statusRect, out Rect? checklistRect)
-        {
-            statusRect = null;
-            checklistRect = null;
-
-            if (!_visibleAutomationPreferScreenAnchoredOverlay)
-                return false;
-
-            if (!TryGetVisibleAutomationScreenBounds(out Rect screenBounds))
-                return false;
-
-            _visibleAutomationScreenBounds = screenBounds;
-
-            float topMargin = VisibleAutomationScreenOverlayTopMargin;
-            float sideMargin = VisibleAutomationScreenOverlaySideMargin;
-            float bottomMargin = VisibleAutomationScreenOverlayBottomMargin;
-            float availableWidth = Mathf.Max(680f, screenBounds.width - sideMargin * 2f);
-            float availableHeight = Mathf.Max(360f, screenBounds.height - topMargin - bottomMargin);
-            float checklistWidth = Mathf.Max(VisibleAutomationScreenChecklistMinWidth, availableWidth * VisibleAutomationScreenChecklistWidthFactor);
-            checklistWidth = Mathf.Min(checklistWidth, availableWidth * 0.42f);
-            float checklistX = screenBounds.xMax - sideMargin - checklistWidth;
-            float checklistY = screenBounds.yMin + topMargin;
-            float checklistHeight = availableHeight;
-
-            float leftAvailableWidth = Mathf.Max(VisibleAutomationScreenStatusMinWidth, checklistX - sideMargin - screenBounds.xMin - sideMargin);
-            float statusWidth = Mathf.Max(VisibleAutomationScreenStatusMinWidth, availableWidth * VisibleAutomationScreenStatusMaxWidthFactor);
-            statusWidth = Mathf.Min(statusWidth, leftAvailableWidth);
-            float statusHeight = _visibleAutomationOverlayPresentationMode
-                ? VisibleAutomationScreenStatusHeight + 12f
-                : VisibleAutomationScreenStatusHeight;
-            float statusX = screenBounds.xMin + sideMargin + Mathf.Max(0f, (leftAvailableWidth - statusWidth) * 0.5f);
-            float statusY = screenBounds.yMin + topMargin;
-
-            statusRect = new Rect(statusX, statusY, statusWidth, statusHeight);
-            checklistRect = new Rect(checklistX, checklistY, checklistWidth, checklistHeight);
-            return true;
-        }
-
-        private bool TryGetVisibleAutomationCompletionReviewOverlayRect(out Rect reviewRect)
-        {
-            reviewRect = default;
-
-            if (!_visibleAutomationPreferScreenAnchoredOverlay)
-                return false;
-
-            if (!TryGetVisibleAutomationScreenBounds(out Rect screenBounds))
-                return false;
-
-            _visibleAutomationScreenBounds = screenBounds;
-
-            float width = Mathf.Min(VisibleAutomationReviewPopupWidth, Mathf.Max(320f, screenBounds.width - VisibleAutomationScreenOverlaySideMargin * 2f));
-            float height = Mathf.Min(VisibleAutomationReviewPopupHeight, Mathf.Max(180f, screenBounds.height - VisibleAutomationScreenOverlayTopMargin * 2f));
-            float x = screenBounds.xMin + Mathf.Max(VisibleAutomationScreenOverlaySideMargin, (screenBounds.width - width) * 0.5f);
-            float y = screenBounds.yMin + Mathf.Max(VisibleAutomationScreenOverlayTopMargin * 2f, (screenBounds.height - height) * 0.34f);
-            x = Mathf.Min(x, screenBounds.xMax - VisibleAutomationScreenOverlaySideMargin - width);
-            y = Mathf.Min(y, screenBounds.yMax - VisibleAutomationScreenOverlayBottomMargin - height);
-            reviewRect = new Rect(x, y, width, height);
-            return reviewRect.width > 0f && reviewRect.height > 0f;
-        }
-
-        private bool TryGetVisibleAutomationScreenBounds(out Rect screenBounds)
-        {
-            screenBounds = default;
-
-            if (ShouldFreezeVisibleAutomationScreenBoundsToLastKnownRect())
-            {
-                screenBounds = _visibleAutomationScreenBounds;
-                return true;
-            }
-
-            _visibleAutomationUsingHostWindowFallbackBounds = false;
-
-            Rect referenceRect = position;
-            if (TryGetHostContainerScreenRect(out Rect hostContainerRect))
-                referenceRect = hostContainerRect;
-
-            if (referenceRect.width <= 0f || referenceRect.height <= 0f)
-            {
-                if (HasCachedVisibleAutomationScreenBounds())
-                {
-                    screenBounds = _visibleAutomationScreenBounds;
-                    return true;
-                }
-
-                return false;
-            }
-
-            if (TryGetDisplayBoundsFromNativeWindow(referenceRect.center, out screenBounds))
-            {
-                _visibleAutomationScreenBounds = screenBounds;
-                return true;
-            }
-
-            // Keep detached overlay windows as the only host model even when native
-            // monitor lookup is unavailable by anchoring them to the owner window rect.
-            _visibleAutomationUsingHostWindowFallbackBounds = true;
-            screenBounds = referenceRect;
-            _visibleAutomationScreenBounds = screenBounds;
-            return true;
-        }
-
-        private bool HasCachedVisibleAutomationScreenBounds()
-        {
-            return _visibleAutomationScreenBounds.width > 0f && _visibleAutomationScreenBounds.height > 0f;
-        }
-
-        private bool ShouldFreezeVisibleAutomationScreenBoundsToLastKnownRect()
-        {
-            return HasCachedVisibleAutomationScreenBounds()
-                && focusedWindow != this
-                && !hasFocus;
-        }
-
-        private bool TryGetHostContainerScreenRect(out Rect screenRect)
-        {
-            screenRect = default;
-
-            object hostView = typeof(EditorWindow)
-                .GetField("m_Parent", BindingFlags.Instance | BindingFlags.NonPublic)
-                ?.GetValue(this);
-            if (hostView == null)
-                return false;
-
-            if (TryReadRectMember(hostView, "screenPosition", out screenRect)
-                || TryReadRectMember(hostView, "windowPosition", out screenRect)
-                || TryReadRectMember(hostView, "position", out screenRect))
-            {
-                return screenRect.width > 0f && screenRect.height > 0f;
-            }
-
-            object containerWindow = hostView.GetType()
-                .GetProperty("window", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
-                ?.GetValue(hostView, null);
-            if (containerWindow == null)
-                return false;
-
-            if (TryReadRectMember(containerWindow, "position", out screenRect)
-                || TryReadRectMember(containerWindow, "screenPosition", out screenRect)
-                || TryReadRectMember(containerWindow, "windowPosition", out screenRect))
-            {
-                return screenRect.width > 0f && screenRect.height > 0f;
-            }
-
-            return false;
-        }
-
-        private static bool TryReadRectMember(object target, string memberName, out Rect rect)
-        {
-            rect = default;
-            if (target == null || string.IsNullOrWhiteSpace(memberName))
-                return false;
-
-            const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
-            Type targetType = target.GetType();
-
-            PropertyInfo property = targetType.GetProperty(memberName, flags);
-            if (property != null && property.PropertyType == typeof(Rect))
-            {
-                rect = (Rect)property.GetValue(target, null);
-                return true;
-            }
-
-            FieldInfo field = targetType.GetField(memberName, flags);
-            if (field != null && field.FieldType == typeof(Rect))
-            {
-                rect = (Rect)field.GetValue(target);
-                return true;
-            }
-
-            return false;
-        }
-
-        private static bool TryGetDisplayBoundsFromNativeWindow(Vector2 referencePoint, out Rect screenBounds)
-        {
-            screenBounds = default;
-
-#if UNITY_EDITOR_WIN
-            if (!TryGetWin32MonitorBounds(referencePoint, out screenBounds))
-                return false;
-
-            return screenBounds.width > 0f && screenBounds.height > 0f;
-#else
-            return false;
-#endif
-        }
-
-#if UNITY_EDITOR_WIN
-        private static bool TryGetWin32MonitorBounds(Vector2 referencePoint, out Rect screenBounds)
-        {
-            screenBounds = default;
-
-            POINT point;
-            point.x = (int)Mathf.Round(referencePoint.x);
-            point.y = (int)Mathf.Round(referencePoint.y);
-            IntPtr monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-            if (monitor == IntPtr.Zero)
-                return false;
-
-            var monitorInfo = new MONITORINFO();
-            monitorInfo.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
-            if (!GetMonitorInfo(monitor, ref monitorInfo))
-                return false;
-
-            RECT workRect = monitorInfo.rcWork;
-            screenBounds = new Rect(
-                workRect.left,
-                workRect.top,
-                Mathf.Max(0, workRect.right - workRect.left),
-                Mathf.Max(0, workRect.bottom - workRect.top));
-            return screenBounds.width > 0f && screenBounds.height > 0f;
-        }
-
-        private const int MONITOR_DEFAULTTONEAREST = 2;
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct POINT
-        {
-            public int x;
-            public int y;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        private struct RECT
-        {
-            public int left;
-            public int top;
-            public int right;
-            public int bottom;
-        }
-
-        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Auto)]
-        private struct MONITORINFO
-        {
-            public int cbSize;
-            public RECT rcMonitor;
-            public RECT rcWork;
-            public uint dwFlags;
-        }
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
-
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
-#endif
-
-        private bool HasVisibleAutomationChecklist()
-        {
-            return _visibleAutomationChecklistItems != null && _visibleAutomationChecklistItems.Length > 0;
-        }
-
-        private bool ShouldAnimateVisibleAutomationOverlay()
-        {
-            if (_visibleAutomationOverlayPresentationMode)
-                return false;
-
-            if (!string.IsNullOrWhiteSpace(_visibleAutomationOverlayStep)
-                && _visibleAutomationOverlayState == VisibleAutomationOverlayState.Running)
-                return true;
-
-            if (!HasVisibleAutomationChecklist())
-                return false;
-
-            double now = EditorApplication.timeSinceStartup;
-            for (int i = 0; i < _visibleAutomationChecklistStates.Length; i++)
-            {
-                if (_visibleAutomationChecklistStates[i] == VisibleAutomationChecklistItemState.Active)
-                    return true;
-
-                if (i < _visibleAutomationChecklistStateChangedAt.Length
-                    && now - _visibleAutomationChecklistStateChangedAt[i] < 1.1d)
-                    return true;
-            }
-
-            return false;
-        }
-
-        private int CountChecklistItemsWithState(VisibleAutomationChecklistItemState state)
-        {
-            if (_visibleAutomationChecklistStates == null)
-                return 0;
-
-            int count = 0;
-            for (int i = 0; i < _visibleAutomationChecklistStates.Length; i++)
-            {
-                if (_visibleAutomationChecklistStates[i] == state)
-                    count++;
-            }
-
-            return count;
-        }
-
-        private static string GetVisibleAutomationChecklistItemGlyph(VisibleAutomationChecklistItemState state)
-        {
-            switch (state)
-            {
-                case VisibleAutomationChecklistItemState.Completed:
-                    return "✓";
-                case VisibleAutomationChecklistItemState.Failed:
-                    return "!";
-                case VisibleAutomationChecklistItemState.Warning:
-                    return "!";
-                case VisibleAutomationChecklistItemState.Active:
-                    return "•";
-                default:
-                    return "○";
-            }
-        }
-
-        private static string GetVisibleAutomationChecklistItemStatusLabel(VisibleAutomationChecklistItemState state)
-        {
-            switch (state)
-            {
-                case VisibleAutomationChecklistItemState.Completed:
-                    return "DONE";
-                case VisibleAutomationChecklistItemState.Failed:
-                    return "FAIL";
-                case VisibleAutomationChecklistItemState.Warning:
-                    return "WARN";
-                case VisibleAutomationChecklistItemState.Active:
-                    return "LIVE";
-                default:
-                    return "WAIT";
-            }
-        }
-
-        private static void GetVisibleAutomationChecklistItemPalette(
-            VisibleAutomationChecklistItemState state,
-            double stateAgeSeconds,
-            double now,
-            bool presentationMode,
-            out Color backgroundColor,
-            out Color borderColor,
-            out Color accentColor,
-            out Color textColor,
-            out Color badgeColor,
-            out Color badgeTextColor,
-            out Color glyphColor)
-        {
-            switch (state)
-            {
-                case VisibleAutomationChecklistItemState.Completed:
-                    {
-                        if (presentationMode)
-                        {
-                            backgroundColor = new Color(0.12f, 0.26f, 0.18f, 0.97f);
-                            borderColor = new Color(0.28f, 0.64f, 0.44f, 0.98f);
-                            accentColor = new Color(0.34f, 0.82f, 0.56f, 1f);
-                            textColor = Color.white;
-                            badgeColor = new Color(0.24f, 0.58f, 0.40f, 1f);
-                            badgeTextColor = Color.white;
-                            glyphColor = new Color(0.84f, 1f, 0.90f, 1f);
-                            break;
-                        }
-
-                        float flash = Mathf.Clamp01(1f - (float)(stateAgeSeconds / 0.9d));
-                        backgroundColor = Color.Lerp(
-                            new Color(0.08f, 0.15f, 0.11f, 0.94f),
-                            new Color(0.18f, 0.34f, 0.24f, 0.98f),
-                            flash);
-                        borderColor = Color.Lerp(
-                            new Color(0.20f, 0.48f, 0.32f, 0.95f),
-                            new Color(0.34f, 0.78f, 0.54f, 1f),
-                            flash);
-                        accentColor = Color.Lerp(
-                            new Color(0.22f, 0.62f, 0.40f, 1f),
-                            new Color(0.40f, 0.95f, 0.63f, 1f),
-                            flash);
-                        textColor = Color.white;
-                        badgeColor = Color.Lerp(
-                            new Color(0.18f, 0.44f, 0.30f, 1f),
-                            new Color(0.28f, 0.70f, 0.46f, 1f),
-                            flash);
-                        badgeTextColor = Color.white;
-                        glyphColor = new Color(0.84f, 1f, 0.90f, 1f);
-                        break;
-                    }
-                case VisibleAutomationChecklistItemState.Failed:
-                    backgroundColor = new Color(0.15f, 0.08f, 0.09f, 0.98f);
-                    borderColor = new Color(0.66f, 0.24f, 0.24f, 0.96f);
-                    accentColor = new Color(0.88f, 0.32f, 0.32f, 1f);
-                    textColor = Color.white;
-                    badgeColor = new Color(0.58f, 0.20f, 0.20f, 1f);
-                    badgeTextColor = Color.white;
-                    glyphColor = new Color(1f, 0.88f, 0.88f, 1f);
-                    break;
-                case VisibleAutomationChecklistItemState.Warning:
-                    backgroundColor = new Color(0.15f, 0.12f, 0.07f, 0.98f);
-                    borderColor = new Color(0.72f, 0.54f, 0.16f, 0.96f);
-                    accentColor = new Color(0.94f, 0.72f, 0.20f, 1f);
-                    textColor = Color.white;
-                    badgeColor = new Color(0.66f, 0.50f, 0.14f, 1f);
-                    badgeTextColor = new Color(0.16f, 0.11f, 0.03f, 1f);
-                    glyphColor = new Color(1f, 0.95f, 0.78f, 1f);
-                    break;
-                case VisibleAutomationChecklistItemState.Active:
-                    {
-                        if (presentationMode)
-                        {
-                            backgroundColor = new Color(0.11f, 0.17f, 0.24f, 0.98f);
-                            borderColor = new Color(0.28f, 0.56f, 0.82f, 0.99f);
-                            accentColor = new Color(0.30f, 0.70f, 0.96f, 1f);
-                            textColor = Color.white;
-                            badgeColor = new Color(0.22f, 0.50f, 0.76f, 1f);
-                            badgeTextColor = Color.white;
-                            glyphColor = new Color(0.86f, 0.95f, 1f, 1f);
-                            break;
-                        }
-
-                        float pulse = 0.5f + 0.5f * Mathf.Sin((float)(now * 4.5d));
-                        backgroundColor = Color.Lerp(
-                            new Color(0.08f, 0.11f, 0.16f, 0.95f),
-                            new Color(0.12f, 0.20f, 0.28f, 0.99f),
-                            pulse);
-                        borderColor = Color.Lerp(
-                            new Color(0.20f, 0.40f, 0.58f, 0.96f),
-                            new Color(0.32f, 0.68f, 0.94f, 1f),
-                            pulse);
-                        accentColor = Color.Lerp(
-                            new Color(0.20f, 0.48f, 0.76f, 1f),
-                            new Color(0.34f, 0.78f, 1f, 1f),
-                            pulse);
-                        textColor = Color.white;
-                        badgeColor = Color.Lerp(
-                            new Color(0.16f, 0.40f, 0.62f, 1f),
-                            new Color(0.26f, 0.62f, 0.90f, 1f),
-                            pulse);
-                        badgeTextColor = Color.white;
-                        glyphColor = new Color(0.86f, 0.95f, 1f, 1f);
-                        break;
-                    }
-                default:
-                    backgroundColor = new Color(0.08f, 0.10f, 0.13f, 0.92f);
-                    borderColor = new Color(0.19f, 0.25f, 0.31f, 0.90f);
-                    accentColor = new Color(0.25f, 0.31f, 0.37f, 0.92f);
-                    textColor = new Color(0.84f, 0.88f, 0.93f, 0.95f);
-                    badgeColor = new Color(0.16f, 0.19f, 0.23f, 1f);
-                    badgeTextColor = new Color(0.77f, 0.82f, 0.88f, 0.95f);
-                    glyphColor = new Color(0.74f, 0.79f, 0.85f, 0.95f);
-                    break;
-            }
-        }
-
-        private string BuildVisibleAutomationOverlayMetaText()
-        {
-            string progressText = BuildVisibleAutomationOverlayProgressText(_visibleAutomationOverlayStepIndex, _visibleAutomationOverlayTotalSteps);
-            if (_visibleAutomationOverlayPresentationMode)
-            {
-                return string.IsNullOrEmpty(progressText)
-                    ? "Presentation Mode"
-                    : progressText + " • Presentation Mode";
-            }
-
-            return progressText;
         }
 
         internal VisibleAutomationOverlayHostSnapshot GetVisibleAutomationOverlayHostSnapshotForTesting()
-        {
-            if (UsesExternalVisibleAutomationOverlay())
-                RefreshVisibleAutomationOverlayVisuals();
-            else if (NeedsVisibleAutomationOverlayHostResync())
-                RefreshVisibleAutomationOverlayVisuals();
-
-            Rect screenBounds = _visibleAutomationScreenBounds;
-            if (screenBounds.width <= 0f || screenBounds.height <= 0f)
-                TryGetVisibleAutomationScreenBounds(out screenBounds);
-
-            if (UsesExternalVisibleAutomationOverlay())
-            {
-                return new VisibleAutomationOverlayHostSnapshot(
-                    VisibleAutomationOverlayHostKind.ExternalPythonProcess,
-                    screenBounds,
-                    false,
-                    default,
-                    false,
-                    default,
-                    false,
-                    default,
-                    _visibleAutomationUsingHostWindowFallbackBounds,
-                    _visibleAutomationExternalOverlayStatePath,
-                    _visibleAutomationExternalOverlayAckPath,
-                    File.Exists(_visibleAutomationExternalOverlayStatePath));
-            }
-
-            return new VisibleAutomationOverlayHostSnapshot(
-                VisibleAutomationOverlayHostKind.DetachedAuxiliaryWindows,
-                screenBounds,
-                _visibleAutomationStatusOverlayWindow != null,
-                _visibleAutomationStatusOverlayWindow != null ? _visibleAutomationStatusOverlayWindow.position : default,
-                _visibleAutomationChecklistOverlayWindow != null,
-                _visibleAutomationChecklistOverlayWindow != null ? _visibleAutomationChecklistOverlayWindow.position : default,
-                _visibleAutomationCompletionReviewOverlayWindow != null,
-                _visibleAutomationCompletionReviewOverlayWindow != null ? _visibleAutomationCompletionReviewOverlayWindow.position : default,
-                _visibleAutomationUsingHostWindowFallbackBounds,
-                _visibleAutomationExternalOverlayStatePath,
-                _visibleAutomationExternalOverlayAckPath,
-                false);
-        }
+            => SmokePresentationCallbacks.GetHostSnapshot();
 
         internal VisibleAutomationExternalOverlayStateDocument GetVisibleAutomationExternalOverlayStateForTesting()
-        {
-            if (!UsesExternalVisibleAutomationOverlay() || string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlayStatePath))
-                return null;
-
-            if (!File.Exists(_visibleAutomationExternalOverlayStatePath))
-                return null;
-
-            try
-            {
-                string json = File.ReadAllText(_visibleAutomationExternalOverlayStatePath);
-                if (string.IsNullOrWhiteSpace(json))
-                    return null;
-
-                return JsonUtility.FromJson<VisibleAutomationExternalOverlayStateDocument>(json);
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ASM-Lite] Failed to read visible automation external overlay state for testing: {ex.Message}");
-                return null;
-            }
-        }
+            => SmokePresentationCallbacks.ReadExternalState();
 
         internal bool TryConsumeVisibleAutomationExternalOverlayAcknowledgementForTesting()
-        {
-            return TryConsumeVisibleAutomationExternalOverlayAcknowledgement();
-        }
+            => SmokePresentationCallbacks.ConsumeExternalAcknowledgement();
 
         internal void ShowVisibleAutomationCompletionReview(string title = null, string message = null)
-        {
-            _visibleAutomationCompletionReviewTitle = string.IsNullOrWhiteSpace(title)
-                ? "Visible smoke results ready"
-                : title.Trim();
-            _visibleAutomationCompletionReviewMessage = string.IsNullOrWhiteSpace(message)
-                ? BuildVisibleAutomationCompletionReviewMessage()
-                : message.Trim();
-            _visibleAutomationCompletionReviewAcknowledged = false;
-            _visibleAutomationCompletionReviewVisible = true;
-            _visibleAutomationCompletionReviewRequestId++;
-            _visibleAutomationExternalOverlayLastAckPayload = string.Empty;
-            DeleteVisibleAutomationExternalOverlayAckFile();
-            RefreshVisibleAutomationOverlayVisuals();
-            Repaint();
-        }
+            => SmokePresentationCallbacks.ShowCompletionReview(title, message);
 
         internal void AcknowledgeVisibleAutomationCompletionReview()
-        {
-            _visibleAutomationCompletionReviewAcknowledged = true;
-            _visibleAutomationCompletionReviewVisible = false;
-            CloseVisibleAutomationCompletionReviewOverlayWindow();
-            RefreshVisibleAutomationOverlayVisuals();
-            Repaint();
-        }
+            => SmokePresentationCallbacks.AcknowledgeCompletionReview();
 
         internal bool IsVisibleAutomationCompletionReviewVisibleForAutomation()
-        {
-            return _visibleAutomationCompletionReviewVisible;
-        }
+            => _smokePresentationCallbacks?.IsCompletionReviewVisible() ?? false;
 
         internal bool WasVisibleAutomationCompletionReviewAcknowledgedForAutomation()
-        {
-            return _visibleAutomationCompletionReviewAcknowledged;
-        }
-
-        private void UpdateVisibleAutomationCompletionReviewState()
-        {
-            if (TryConsumeVisibleAutomationExternalOverlayAcknowledgement())
-                return;
-
-            if (!_visibleAutomationCompletionReviewVisible)
-                return;
-
-            if (_visibleAutomationCompletionReviewOverlayWindow != null)
-                _visibleAutomationCompletionReviewOverlayWindow.Repaint();
-        }
-
-        private string BuildVisibleAutomationCompletionReviewMessage()
-        {
-            int totalItems = _visibleAutomationChecklistItems?.Length ?? 0;
-            int completedItems = CountChecklistItemsWithState(VisibleAutomationChecklistItemState.Completed);
-            string progressText = BuildVisibleAutomationOverlayProgressText(_visibleAutomationOverlayStepIndex, _visibleAutomationOverlayTotalSteps);
-            string statusLabel = GetVisibleAutomationOverlayStatusLabel(_visibleAutomationOverlayState);
-            string summaryText = totalItems > 0
-                ? $"Checklist complete: {completedItems}/{totalItems} steps finished."
-                : "Checklist complete.";
-
-            if (!string.IsNullOrWhiteSpace(progressText))
-                return $"{statusLabel} • {progressText}\n{summaryText}\nReview the overlays, then click Accept and close when you are ready to approve this run.";
-
-            return $"{statusLabel}\n{summaryText}\nReview the overlays, then click Accept and close when you are ready to approve this run.";
-        }
-
-        private void SetVisibleAutomationChecklistItems(string[] checklistItems)
-        {
-            if (checklistItems == null || checklistItems.Length == 0)
-            {
-                _visibleAutomationChecklistItems = Array.Empty<string>();
-                _visibleAutomationChecklistStates = Array.Empty<VisibleAutomationChecklistItemState>();
-                _visibleAutomationChecklistStateChangedAt = Array.Empty<double>();
-                EnsureVisibleAutomationChecklistVisualCount(0);
-                return;
-            }
-
-            var sanitized = checklistItems
-                .Where(item => !string.IsNullOrWhiteSpace(item))
-                .Select(item => item.Trim())
-                .ToArray();
-
-            bool sameItems = _visibleAutomationChecklistItems != null
-                && sanitized.Length == _visibleAutomationChecklistItems.Length;
-            if (sameItems)
-            {
-                for (int i = 0; i < sanitized.Length; i++)
-                {
-                    if (!string.Equals(sanitized[i], _visibleAutomationChecklistItems[i], StringComparison.Ordinal))
-                    {
-                        sameItems = false;
-                        break;
-                    }
-                }
-            }
-
-            if (sameItems)
-                return;
-
-            _visibleAutomationChecklistItems = sanitized;
-            _visibleAutomationChecklistStates = new VisibleAutomationChecklistItemState[sanitized.Length];
-            _visibleAutomationChecklistStateChangedAt = new double[sanitized.Length];
-            double now = EditorApplication.timeSinceStartup;
-            for (int i = 0; i < sanitized.Length; i++)
-                _visibleAutomationChecklistStateChangedAt[i] = now;
-
-            EnsureVisibleAutomationChecklistVisualCount(sanitized.Length);
-        }
-
-        private void UpdateVisibleAutomationChecklistProgress(int stepIndex, VisibleAutomationOverlayState overlayState)
-        {
-            if (!HasVisibleAutomationChecklist())
-                return;
-
-            int clampedActiveIndex = Mathf.Clamp(stepIndex - 1, 0, _visibleAutomationChecklistItems.Length - 1);
-            bool hasActiveIndex = stepIndex > 0 && _visibleAutomationChecklistItems.Length > 0;
-
-            for (int i = 0; i < _visibleAutomationChecklistStates.Length; i++)
-            {
-                VisibleAutomationChecklistItemState desiredState;
-                if (!hasActiveIndex)
-                {
-                    desiredState = overlayState == VisibleAutomationOverlayState.Success
-                        ? VisibleAutomationChecklistItemState.Completed
-                        : VisibleAutomationChecklistItemState.Pending;
-                }
-                else if (i < clampedActiveIndex)
-                {
-                    desiredState = VisibleAutomationChecklistItemState.Completed;
-                }
-                else if (i > clampedActiveIndex)
-                {
-                    desiredState = VisibleAutomationChecklistItemState.Pending;
-                }
-                else
-                {
-                    desiredState = overlayState switch
-                    {
-                        VisibleAutomationOverlayState.Success => VisibleAutomationChecklistItemState.Completed,
-                        VisibleAutomationOverlayState.Failure => VisibleAutomationChecklistItemState.Failed,
-                        VisibleAutomationOverlayState.Warning => VisibleAutomationChecklistItemState.Warning,
-                        _ => VisibleAutomationChecklistItemState.Active,
-                    };
-                }
-
-                if (_visibleAutomationChecklistStates[i] != desiredState)
-                {
-                    _visibleAutomationChecklistStates[i] = desiredState;
-                    if (i < _visibleAutomationChecklistStateChangedAt.Length)
-                        _visibleAutomationChecklistStateChangedAt[i] = EditorApplication.timeSinceStartup;
-                }
-            }
-        }
-
-        private static string BuildVisibleAutomationOverlayProgressText(int stepIndex, int totalSteps)
-        {
-            if (stepIndex > 0 && totalSteps > 0)
-                return $"Step {stepIndex}/{totalSteps}";
-
-            if (stepIndex > 0)
-                return $"Step {stepIndex}";
-
-            return string.Empty;
-        }
-
-        private static string GetVisibleAutomationOverlayStatusLabel(VisibleAutomationOverlayState state)
-        {
-            switch (state)
-            {
-                case VisibleAutomationOverlayState.Success:
-                    return "PASSED";
-                case VisibleAutomationOverlayState.Failure:
-                    return "FAILED";
-                case VisibleAutomationOverlayState.Warning:
-                    return "NOTICE";
-                default:
-                    return "RUNNING";
-            }
-        }
-
-        private static void GetVisibleAutomationOverlayPalette(
-            VisibleAutomationOverlayState state,
-            out Color accentColor,
-            out Color backgroundColor,
-            out Color borderColor,
-            out Color badgeColor,
-            out Color badgeTextColor)
-        {
-            switch (state)
-            {
-                case VisibleAutomationOverlayState.Success:
-                    accentColor = new Color(0.22f, 0.75f, 0.45f, 1f);
-                    backgroundColor = new Color(0.06f, 0.11f, 0.08f, 0.96f);
-                    borderColor = new Color(0.24f, 0.60f, 0.39f, 0.95f);
-                    badgeColor = new Color(0.18f, 0.46f, 0.30f, 1f);
-                    badgeTextColor = Color.white;
-                    break;
-                case VisibleAutomationOverlayState.Failure:
-                    accentColor = new Color(0.86f, 0.30f, 0.30f, 1f);
-                    backgroundColor = new Color(0.13f, 0.07f, 0.08f, 0.97f);
-                    borderColor = new Color(0.58f, 0.22f, 0.22f, 0.96f);
-                    badgeColor = new Color(0.52f, 0.18f, 0.18f, 1f);
-                    badgeTextColor = Color.white;
-                    break;
-                case VisibleAutomationOverlayState.Warning:
-                    accentColor = new Color(0.90f, 0.67f, 0.22f, 1f);
-                    backgroundColor = new Color(0.13f, 0.10f, 0.06f, 0.97f);
-                    borderColor = new Color(0.62f, 0.47f, 0.17f, 0.95f);
-                    badgeColor = new Color(0.60f, 0.45f, 0.14f, 1f);
-                    badgeTextColor = new Color(0.12f, 0.08f, 0.02f, 1f);
-                    break;
-                default:
-                    accentColor = new Color(0.18f, 0.65f, 0.70f, 1f);
-                    backgroundColor = new Color(0.07f, 0.08f, 0.10f, 0.94f);
-                    borderColor = new Color(0.14f, 0.39f, 0.43f, 0.96f);
-                    badgeColor = new Color(0.15f, 0.39f, 0.43f, 1f);
-                    badgeTextColor = Color.white;
-                    break;
-            }
-        }
+            => _smokePresentationCallbacks?.WasCompletionReviewAcknowledged() ?? false;
 
         private void ProcessQueuedVisibleAutomationAction()
         {
@@ -2023,7 +487,7 @@ namespace ASMLite.Editor
 
             var component = GetOrRefreshComponent();
             var toolState = GetOrRefreshToolState(component);
-            var hierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions);
+            var hierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions, GetParameterBudget(component));
             if (!hierarchy.TryGetDescriptor(queuedAction, out var descriptor))
             {
                 Debug.LogWarning($"[ASM-Lite] Visible automation skipped unavailable action '{queuedAction}' for current tool state '{toolState}'.");
@@ -2752,7 +1216,7 @@ namespace ASMLite.Editor
 
         // ── Install Path Tree UI ──────────────────────────────────────────────
 
-        private void DrawInstallPathTree(ASMLiteComponent component)
+        private MenuTreeNode GetCachedInstallPathTree()
         {
             // Invalidate cached tree when avatar changes.
             if (_lastInstallPathTreeAvatar != _selectedAvatar)
@@ -2764,6 +1228,13 @@ namespace ASMLite.Editor
 
             if (_cachedInstallPathTree == null)
                 _cachedInstallPathTree = BuildInstallPathTree(_selectedAvatar);
+
+            return _cachedInstallPathTree;
+        }
+
+        private void DrawInstallPathTree(ASMLiteComponent component)
+        {
+            GetCachedInstallPathTree();
 
             string currentPath = component
                 ? NormalizeOptionalString(component.customInstallPath)
@@ -3154,7 +1625,7 @@ namespace ASMLite.Editor
             return expanded.OrderBy(p => p, StringComparer.Ordinal).ToArray();
         }
 
-        private void DrawParameterChecklist(ASMLiteComponent component)
+        private void EnsureCachedParameterDiscovery()
         {
             if (_lastParamListAvatar != _selectedAvatar)
             {
@@ -3167,6 +1638,11 @@ namespace ASMLite.Editor
                 _cachedParamList = GetBackableParameterNames(_selectedAvatar);
             if (_cachedParamTree == null)
                 _cachedParamTree = BuildParamTree(_selectedAvatar);
+        }
+
+        private void DrawParameterChecklist(ASMLiteComponent component)
+        {
+            EnsureCachedParameterDiscovery();
 
             EditorGUILayout.Space(2f);
             EditorGUILayout.BeginHorizontal();
@@ -5107,6 +3583,27 @@ namespace ASMLite.Editor
                 toggleBrokerReport.CandidateCollisionAdjustments));
 
             EditorGUILayout.HelpBox(BuildCombinedStatusMessage(snapshot), ToMessageType(GetCombinedStatusSeverity(snapshot)));
+            var budget = GetDisplayParameterBudget(component);
+            bool bakedOnly = !hasComponent && (toolState == ASMLiteInstallationState.Detached || toolState == ASMLiteInstallationState.Vendorized);
+            if (bakedOnly)
+            {
+                var installed = ASMLiteBuilder.MeasureParameterBudget(_selectedAvatar.expressionParameters?.parameters);
+                EditorGUILayout.LabelField(installed.Readable ? $"Currently baked: {installed.CountText}" : installed.Message,
+                    EditorStyles.wordWrappedMiniLabel);
+                EditorGUILayout.LabelField("Pending settings apply when you Return to Package Managed; they do not change the baked avatar yet.",
+                    EditorStyles.wordWrappedMiniLabel);
+            }
+            if (budget.Readable)
+            {
+                string caption = bakedOnly ? "After Return to Package Managed" : "With these settings";
+                EditorGUI.ProgressBar(EditorGUILayout.GetControlRect(false, 20),
+                    Mathf.Clamp01((float)budget.Total / ASMLiteParameterBudget.Limit),
+                    $"{caption}: {budget.CountText}");
+                EditorGUILayout.LabelField($"Existing avatar {budget.OriginalCount:N0} + ASM-Lite additions {budget.Contribution:N0} = {budget.Total:N0} parameters",
+                    EditorStyles.wordWrappedMiniLabel);
+            }
+            EditorGUILayout.HelpBox(budget.Message, budget.BlocksGeneration ? MessageType.Error
+                : !budget.Complete || budget.Remaining == 0 ? MessageType.Warning : MessageType.Info);
         }
 
         private static string ResolveStatusCopy(ASMLiteInstallationState toolState, bool hasComponent)
@@ -5450,7 +3947,7 @@ namespace ASMLite.Editor
         {
             var component = GetOrRefreshComponent();
             var toolState = GetOrRefreshToolState(component);
-            var hierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions);
+            var hierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions, GetDisplayParameterBudget(component));
 
             EditorGUILayout.BeginVertical("box");
             for (int i = 0; i < hierarchy.PrimaryDescriptors.Length; i++)
@@ -5700,12 +4197,69 @@ namespace ASMLite.Editor
         {
             var component = GetOrRefreshComponent();
             var toolState = GetOrRefreshToolState(component);
-            return BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions);
+            return BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions, GetParameterBudget(component));
         }
 
-        internal static AsmLiteActionHierarchy BuildActionHierarchyContract(ASMLiteInstallationState toolState, bool hasComponent, bool advancedDisclosureExpanded)
+        internal static AsmLiteActionHierarchy BuildActionHierarchyContract(ASMLiteInstallationState toolState, bool hasComponent, bool advancedDisclosureExpanded,
+            ASMLiteParameterBudget? budget = null)
         {
-            return AsmLiteWindowActionModel.Build(toolState, hasComponent, advancedDisclosureExpanded);
+            return AsmLiteWindowActionModel.Build(toolState, hasComponent, advancedDisclosureExpanded, budget);
+        }
+
+        internal ASMLiteParameterBudget GetDisplayParameterBudget(ASMLiteComponent component = null)
+        {
+            component = component != null ? component : GetOrRefreshComponent();
+            int slots = component != null ? component.slotCount : _pendingSlotCount;
+            bool useExclusions = component != null ? component.useParameterExclusions : _pendingUseParameterExclusions;
+            string[] exclusions = (useExclusions
+                ? component != null ? component.excludedParameterNames : _pendingExcludedParameterNames
+                : null) ?? Array.Empty<string>();
+            var parameters = _selectedAvatar != null ? _selectedAvatar.expressionParameters : null;
+            var schema = parameters != null ? parameters.parameters : null;
+            bool updating = EditorApplication.isUpdating;
+
+            if (_cachedDisplayBudget.HasValue && _displayBudgetAvatar == _selectedAvatar
+                && _displayBudgetComponent == component && _displayBudgetParameters == parameters
+                && ReferenceEquals(_displayBudgetSchema, schema) && _displayBudgetSlotCount == slots
+                && _displayBudgetUseExclusions == useExclusions && _displayBudgetIsUpdating == updating
+                && _displayBudgetExclusions.SequenceEqual(exclusions, StringComparer.Ordinal))
+                return _cachedDisplayBudget.Value;
+
+            // Only drawing uses this cache. Generation and automation checks stay fresh.
+            var budget = GetParameterBudget(component);
+            _cachedDisplayBudget = budget.Readable ? budget : (ASMLiteParameterBudget?)null;
+            _displayBudgetAvatar = _selectedAvatar;
+            _displayBudgetComponent = component;
+            _displayBudgetParameters = parameters;
+            _displayBudgetSchema = schema;
+            _displayBudgetSlotCount = slots;
+            _displayBudgetUseExclusions = useExclusions;
+            _displayBudgetExclusions = CloneStrings(exclusions);
+            _displayBudgetIsUpdating = updating;
+            return budget;
+        }
+
+        internal ASMLiteParameterBudget GetParameterBudget(ASMLiteComponent component = null)
+        {
+            component = component != null ? component : GetOrRefreshComponent();
+            try
+            {
+                return ASMLiteBuilder.CalculateParameterBudget(_selectedAvatar, component != null
+                    ? ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(component) : CapturePendingCustomizationSnapshot());
+            }
+            catch (Exception exception)
+            {
+                return new ASMLiteParameterBudget(0, 0, false, $"Calculating… Parameter inputs are unreadable ({exception.GetType().Name}). Retry after import.");
+            }
+        }
+
+        private bool CheckGenerationBudget(ASMLiteComponent component, bool showDialogs)
+        {
+            var diagnostic = GetParameterBudget(component).ToDiagnostic();
+            if (diagnostic.Success) return true;
+            Debug.LogError(diagnostic.ToLogString());
+            if (showDialogs) EditorUtility.DisplayDialog("ASM-Lite: Parameter Budget", diagnostic.Message, "OK");
+            return false;
         }
 
         internal static bool IsMaintenanceAction(AsmLiteWindowAction action)
@@ -5728,6 +4282,7 @@ namespace ASMLite.Editor
             _cachedComponent = null;
             _lastRefreshFrame = -1;
             _cachedToolState = null;
+            _cachedDisplayBudget = null;
             _cachedParamList = null;
             _cachedParamTree = null;
             _cachedInstallPathTree = null;
@@ -5854,20 +4409,6 @@ namespace ASMLite.Editor
             return ASMLiteWindowOperations.TryRefreshLiveInstallPathPrefix(component, contextLabel);
         }
 
-        private static bool TryRestoreAvatarGeneratedAssetsToPackageManaged(VRCAvatarDescriptor avatar, string vendorizedDir)
-        {
-            return ASMLiteWindowOperations.TryRestoreAvatarGeneratedAssetsToPackageManaged(avatar, vendorizedDir);
-        }
-
-        private static bool TryDeleteVendorizedGeneratedAssetsFolder(string vendorizedDir)
-        {
-            return ASMLiteWindowOperations.TryDeleteVendorizedGeneratedAssetsFolder(vendorizedDir);
-        }
-
-        private static bool TryVendorizeGeneratedAssetsToAvatarFolder(VRCAvatarDescriptor avatar, out string vendorizedDir)
-        {
-            return ASMLiteWindowOperations.TryVendorizeGeneratedAssetsToAvatarFolder(avatar, out vendorizedDir);
-        }
 
         private static bool TryRetargetLiveFullControllerGeneratedAssets(ASMLiteComponent component, string generatedDir)
         {
@@ -6101,6 +4642,7 @@ namespace ASMLite.Editor
         {
             if (_selectedAvatar == null)
                 return;
+            if (!CheckGenerationBudget(null, showDialogs)) return;
 
             var existing = _selectedAvatar.GetComponentInChildren<ASMLiteComponent>(includeInactive: true);
             if (existing != null)
@@ -6179,6 +4721,7 @@ namespace ASMLite.Editor
         {
             if (component == null)
                 return;
+            if (!CheckGenerationBudget(component, showDialogs)) return;
 
             // Check for stale prms entry from pre-1.0.5 prefab instances. If present,
             // destroy the old instance and re-add a fresh prefab so the double-path
@@ -6234,108 +4777,17 @@ namespace ASMLite.Editor
 
             try
             {
-                var rebuildAvatar = ResolveRebuildAvatar(component, _selectedAvatar);
-                bool wasUsingVendorizedGeneratedAssets = component.useVendorizedGeneratedAssets;
-                bool shouldIsolateGeneratedOutputs = wasUsingVendorizedGeneratedAssets || stagePackageManagedGeneratedAssets;
-                if (stagePackageManagedGeneratedAssets
-                    && !wasUsingVendorizedGeneratedAssets
-                    && !TryValidatePackageManagedRebuildAvatar(rebuildAvatar, out string packageManagedValidationFailure))
-                {
-                    Debug.LogWarning("[ASM-Lite] Package-managed rebuild aborted because avatar descriptor generated-asset references could not be safely retargeted. " + packageManagedValidationFailure);
-                    return;
-                }
-
-                ASMLitePackageGeneratedOutputSnapshot packageOutputSnapshot = shouldIsolateGeneratedOutputs
-                    ? ASMLitePackageGeneratedOutputSnapshot.Capture()
-                    : null;
-                bool rebuildCompleted = false;
-                bool rebuildAbortedBeforeBuild = false;
-                Exception rebuildException = null;
-                Exception packageOutputRestoreException = null;
-                ASMLiteBuilder.RebuildMigrationReport migrationReport = default;
-                try
-                {
-                    // Rebuild-prep contract for the reverted VF delivery path:
-                    // 1) collapse duplicate stale VF.Model.VRCFury components, preserving one;
-                    // 2) strip only direct-injection-era descriptor remnants (ASMLite_ namespace)
-                    //    so rebuild input reflects generated assets + VF wiring only.
-                    migrationReport = ASMLiteBuilder.PrepareRevertedDeliveryRebuild(component);
-
-                    if (!TryRefreshLiveInstallPathPrefix(component, "Bake"))
-                    {
-                        Debug.LogError("[ASM-Lite] Bake aborted before asset rebuild because live FullController menu prefix refresh failed.");
-                        rebuildAbortedBeforeBuild = true;
-                    }
-                    else
-                    {
-                        int count = ASMLiteBuilder.Build(component);
-                        var buildDiagnostic = ASMLiteBuilder.GetLatestBuildDiagnosticResult();
-                        if (count < 0 || buildDiagnostic == null || !buildDiagnostic.Success)
-                        {
-                            Debug.LogError(buildDiagnostic != null
-                                ? buildDiagnostic.ToLogString()
-                                : "[ASM-Lite] Generated asset build failed without a specific diagnostic.");
-                        }
-                        else
-                        {
-                            _discoveredParamCount = count;
-
-                            if (!shouldIsolateGeneratedOutputs)
-                            {
-                                rebuildCompleted = true;
-                            }
-                            else if (TryStageRebuildGeneratedAssetsToAvatarLocal(
-                                component,
-                                rebuildAvatar,
-                                wasUsingVendorizedGeneratedAssets,
-                                out string syncedDir))
-                            {
-                                rebuildCompleted = true;
-                                Debug.Log(wasUsingVendorizedGeneratedAssets
-                                    ? $"[ASM-Lite] Vendorized payload sync complete at '{syncedDir}'."
-                                    : $"[ASM-Lite] Package-managed rebuild staged generated assets at '{syncedDir}' and restored package templates.");
-                            }
-                        }
-                    }
-                }
-                catch (Exception ex)
-                {
-                    rebuildException = ex;
-                }
-                finally
-                {
-                    if (packageOutputSnapshot != null)
-                    {
-                        try
-                        {
-                            packageOutputSnapshot.Restore();
-                        }
-                        catch (Exception ex)
-                        {
-                            packageOutputRestoreException = ex;
-                        }
-                    }
-                }
-
-                if (packageOutputRestoreException != null)
-                {
-                    Debug.LogError($"[ASM-Lite] Failed to restore package generated outputs after rebuild. Context: '{ASMLiteAssetPaths.GeneratedDir}; {ASMLiteAssetPaths.Prefab}'. Remediation: Restore the protected package generated outputs before rebuilding again. {packageOutputRestoreException.Message}");
-                    return;
-                }
-
-                if (rebuildException != null)
-                {
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(rebuildException).Throw();
-                    return;
-                }
-
-                if (rebuildAbortedBeforeBuild || !rebuildCompleted)
+                var result = ASMLiteWindowOperations.ExecuteRebuild(component, _selectedAvatar, stagePackageManagedGeneratedAssets);
+                if (result.DiscoveredParamCount >= 0)
+                    _discoveredParamCount = result.DiscoveredParamCount;
+                if (result.Exception != null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(result.Exception).Throw();
+                if (!result.Completed)
                     return;
 
-                AssetDatabase.Refresh();
                 var migrationOutcome = ASMLiteMigrationContinuityService.CreateOutcomeReport(
                     ASMLiteBuilder.GetLatestLegacyAliasContinuityReport(),
-                    migrationReport,
+                    result.MigrationReport,
                     default);
                 string migrationSummary = migrationOutcome.ToCompactSummary();
                 if (migrationOutcome.HasNonCriticalSignals)
@@ -6353,144 +4805,6 @@ namespace ASMLite.Editor
                         "OK");
                 }
                 Debug.LogException(ex);
-            }
-        }
-
-        private static VRCAvatarDescriptor ResolveRebuildAvatar(ASMLiteComponent component, VRCAvatarDescriptor selectedAvatar)
-        {
-            if (selectedAvatar != null)
-                return selectedAvatar;
-
-            return component != null
-                ? component.GetComponentInParent<VRCAvatarDescriptor>(includeInactive: true)
-                : null;
-        }
-
-        private static bool TryValidatePackageManagedRebuildAvatar(VRCAvatarDescriptor avatar, out string failureMessage)
-        {
-            if (avatar == null)
-            {
-                failureMessage = "No VRCAvatarDescriptor was available for avatar-local generated-asset staging.";
-                return false;
-            }
-
-            if (avatar.baseAnimationLayers == null)
-            {
-                failureMessage = "The avatar descriptor base animation layers array was null.";
-                return false;
-            }
-
-            failureMessage = string.Empty;
-            return true;
-        }
-
-        private static bool TryStageRebuildGeneratedAssetsToAvatarLocal(
-            ASMLiteComponent component,
-            VRCAvatarDescriptor avatar,
-            bool wasUsingVendorizedGeneratedAssets,
-            out string syncedDir)
-        {
-            syncedDir = string.Empty;
-            if (component == null)
-            {
-                Debug.LogError("[ASM-Lite] Rebuild generated-asset staging failed because the ASM-Lite component was null.");
-                return false;
-            }
-
-            if (avatar == null)
-            {
-                Debug.LogError("[ASM-Lite] Rebuild generated-asset staging failed because the avatar descriptor was null.");
-                return false;
-            }
-
-            string previousVendorizedDir = NormalizeOptionalString(component.vendorizedGeneratedAssetsPath);
-            bool restoredExistingVendorizedReferencesToPackage = false;
-            if (wasUsingVendorizedGeneratedAssets && !string.IsNullOrWhiteSpace(previousVendorizedDir))
-            {
-                var descriptorRestoreResult = ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToPackageManaged(avatar, previousVendorizedDir);
-                if (!descriptorRestoreResult.Success)
-                {
-                    Debug.LogError(descriptorRestoreResult.ToLogString());
-                    return false;
-                }
-
-                if (!ASMLiteWindowOperations.TryRetargetLiveFullControllerGeneratedAssets(
-                    component,
-                    ASMLiteAssetPaths.GeneratedDir))
-                {
-                    ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToVendorized(avatar, previousVendorizedDir);
-                    return false;
-                }
-
-                restoredExistingVendorizedReferencesToPackage = true;
-            }
-
-            var mirrorResult = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(avatar);
-            if (!mirrorResult.Success)
-            {
-                Debug.LogError(mirrorResult.ToLogString());
-                if (restoredExistingVendorizedReferencesToPackage)
-                {
-                    var descriptorRollbackResult = ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToVendorized(avatar, previousVendorizedDir);
-                    if (!descriptorRollbackResult.Success)
-                        Debug.LogError(descriptorRollbackResult.ToLogString());
-
-                    ASMLiteWindowOperations.TryRetargetLiveFullControllerGeneratedAssets(component, previousVendorizedDir);
-                }
-
-                return false;
-            }
-
-            bool descriptorRetargeted = false;
-            bool shouldRollbackMirror = true;
-            try
-            {
-                var descriptorResult = ASMLiteGeneratedAssetMirrorService.RetargetAvatarGeneratedAssetsToVendorized(avatar, mirrorResult.TargetPath);
-                if (!descriptorResult.Success)
-                {
-                    Debug.LogError(descriptorResult.ToLogString());
-                    return false;
-                }
-
-                descriptorRetargeted = true;
-
-                if (!ASMLiteWindowOperations.TryRetargetLiveFullControllerGeneratedAssets(component, mirrorResult.TargetPath))
-                {
-                    return false;
-                }
-
-                var finalizeResult = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedMirror(mirrorResult);
-                if (!finalizeResult.Success)
-                {
-                    Debug.LogError(finalizeResult.ToLogString());
-                    return false;
-                }
-
-                shouldRollbackMirror = false;
-                component.useVendorizedGeneratedAssets = true;
-                component.vendorizedGeneratedAssetsPath = mirrorResult.TargetPath;
-                EditorUtility.SetDirty(component);
-                AssetDatabase.SaveAssets();
-                syncedDir = mirrorResult.TargetPath;
-                return true;
-            }
-            finally
-            {
-                if (shouldRollbackMirror)
-                {
-                    if (descriptorRetargeted)
-                    {
-                        var descriptorRestoreResult = wasUsingVendorizedGeneratedAssets && !string.IsNullOrWhiteSpace(previousVendorizedDir)
-                            ? ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToVendorized(avatar, previousVendorizedDir)
-                            : ASMLiteGeneratedAssetMirrorService.RestoreAvatarGeneratedAssetsToPackageManaged(avatar, mirrorResult.TargetPath);
-                        if (!descriptorRestoreResult.Success)
-                            Debug.LogError(descriptorRestoreResult.ToLogString());
-                    }
-
-                    var rollbackResult = ASMLiteGeneratedAssetMirrorService.RollbackVendorizedMirror(mirrorResult);
-                    if (!rollbackResult.Success)
-                        Debug.LogError(rollbackResult.ToLogString());
-                }
             }
         }
 
@@ -6589,35 +4903,7 @@ namespace ASMLite.Editor
         }
 
         internal void ConfigureExternalVisibleAutomationOverlay(string statePath, string ackPath)
-        {
-            string normalizedStatePath = string.IsNullOrWhiteSpace(statePath)
-                ? string.Empty
-                : Path.GetFullPath(statePath.Trim());
-            string normalizedAckPath = string.IsNullOrWhiteSpace(ackPath)
-                ? string.Empty
-                : Path.GetFullPath(ackPath.Trim());
-            bool changed = !string.Equals(_visibleAutomationExternalOverlayStatePath, normalizedStatePath, StringComparison.Ordinal)
-                || !string.Equals(_visibleAutomationExternalOverlayAckPath, normalizedAckPath, StringComparison.Ordinal);
-
-            if (!changed
-                && string.Equals(_visibleAutomationExternalOverlayStatePath, normalizedStatePath, StringComparison.Ordinal)
-                && string.Equals(_visibleAutomationExternalOverlayAckPath, normalizedAckPath, StringComparison.Ordinal)
-                && (!string.IsNullOrWhiteSpace(_visibleAutomationExternalOverlaySessionId) || string.IsNullOrWhiteSpace(normalizedStatePath)))
-            {
-                return;
-            }
-
-            _visibleAutomationExternalOverlayStatePath = normalizedStatePath;
-            _visibleAutomationExternalOverlayAckPath = normalizedAckPath;
-            _visibleAutomationExternalOverlaySessionId = string.IsNullOrWhiteSpace(normalizedStatePath)
-                ? string.Empty
-                : Guid.NewGuid().ToString("N");
-            _visibleAutomationExternalOverlayLastPublishedJson = string.Empty;
-            _visibleAutomationExternalOverlayLastAckPayload = string.Empty;
-            _visibleAutomationCompletionReviewRequestId = 0;
-            DeleteVisibleAutomationExternalOverlayAckFile();
-            RefreshVisibleAutomationOverlayVisuals();
-        }
+            => SmokePresentationCallbacks.ConfigureExternalOverlay(statePath, ackPath);
 
         internal void SetVisibleAutomationOverlayStatus(
             string title,
@@ -6627,47 +4913,10 @@ namespace ASMLite.Editor
             VisibleAutomationOverlayState state = VisibleAutomationOverlayState.Running,
             bool presentationMode = false,
             string[] checklistItems = null)
-        {
-            _visibleAutomationOverlayTitle = string.IsNullOrWhiteSpace(title)
-                ? "ASM-Lite visible smoke test"
-                : title.Trim();
-            _visibleAutomationOverlayStep = string.IsNullOrWhiteSpace(step)
-                ? string.Empty
-                : step.Trim();
-            _visibleAutomationOverlayStepIndex = Mathf.Max(0, stepIndex);
-            _visibleAutomationOverlayTotalSteps = Mathf.Max(0, totalSteps);
-            _visibleAutomationOverlayState = state;
-            _visibleAutomationOverlayPresentationMode = presentationMode;
-
-            if (checklistItems != null)
-                SetVisibleAutomationChecklistItems(checklistItems);
-
-            UpdateVisibleAutomationChecklistProgress(_visibleAutomationOverlayStepIndex, _visibleAutomationOverlayState);
-            RefreshVisibleAutomationOverlayVisuals();
-            Repaint();
-        }
+            => SmokePresentationCallbacks.SetOverlayStatus(title, step, stepIndex, totalSteps, state, presentationMode, checklistItems);
 
         internal void ClearVisibleAutomationOverlay()
-        {
-            _visibleAutomationOverlayTitle = string.Empty;
-            _visibleAutomationOverlayStep = string.Empty;
-            _visibleAutomationOverlayStepIndex = 0;
-            _visibleAutomationOverlayTotalSteps = 0;
-            _visibleAutomationOverlayState = VisibleAutomationOverlayState.Running;
-            _visibleAutomationOverlayPresentationMode = false;
-            _visibleAutomationChecklistItems = Array.Empty<string>();
-            _visibleAutomationChecklistStates = Array.Empty<VisibleAutomationChecklistItemState>();
-            _visibleAutomationChecklistStateChangedAt = Array.Empty<double>();
-            _visibleAutomationCompletionReviewVisible = false;
-            _visibleAutomationCompletionReviewAcknowledged = false;
-            _visibleAutomationCompletionReviewTitle = string.Empty;
-            _visibleAutomationCompletionReviewMessage = string.Empty;
-            _visibleAutomationUsingHostWindowFallbackBounds = false;
-            EnsureVisibleAutomationChecklistVisualCount(0);
-            CloseVisibleAutomationOverlayPopupWindows();
-            RefreshVisibleAutomationOverlayVisuals();
-            Repaint();
-        }
+            => _smokePresentationCallbacks?.ClearOverlay();
 
         internal enum VisibleAutomationOverlayHostKind
         {
@@ -7615,7 +5864,26 @@ namespace ASMLite.Editor
 
         internal string[] GetVisibleParameterBackupOptionsForAutomation()
         {
-            return GetVisibleParameterBackupOptionsForTesting(_selectedAvatar);
+            EnsureCachedParameterDiscovery();
+            var names = new List<string>();
+            CollectParameterTreeNames(_cachedParamTree, names);
+            return ASMLiteParameterBackupPresetResolver.NormalizeVisibleNames(names.Intersect(_cachedParamList));
+        }
+
+        private static void CollectParameterTreeNames(ParamTreeNode node, List<string> names)
+        {
+            if (node.IsParam)
+                names.Add(node.ParamName);
+            foreach (var child in node.Children)
+                CollectParameterTreeNames(child, names);
+        }
+
+        internal string[] GetVisibleInstallPathOptionsForAutomation()
+        {
+            var paths = new List<string>();
+            CollectTreePaths(GetCachedInstallPathTree(), paths);
+            return paths.Where(path => !string.IsNullOrEmpty(path))
+                .Distinct(StringComparer.Ordinal).OrderBy(path => path, StringComparer.Ordinal).ToArray();
         }
 
         internal static string[] NormalizeParameterBackupOptionNamesForAutomation(IEnumerable<string> names)
@@ -7811,7 +6079,7 @@ namespace ASMLite.Editor
             ASMLiteMigrationContinuityService.ComponentCustomizationSnapshot customization)
         {
             var toolState = GetOrRefreshToolState(component);
-            var actionHierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions);
+            var actionHierarchy = BuildActionHierarchyContract(toolState, component != null, _showAdvancedActions, GetParameterBudget(component));
             return ASMLiteCustomizationDraft.CreateAutomationSnapshot(
                 _selectedAvatar,
                 component,
@@ -7878,531 +6146,6 @@ namespace ASMLite.Editor
             ReturnToPackageManaged(showDialogs: false);
         }
 
-        private abstract class VisibleAutomationOverlayPopupWindowBase : EditorWindow
-        {
-            private const float PositionSyncEpsilon = 0.5f;
-
-            protected ASMLiteWindow Owner;
-            private bool _hasBeenShown;
-
-            protected static void ApplyBorder(VisualElement element, Color color, float width = 1f)
-            {
-                if (element == null)
-                    return;
-
-                element.style.borderLeftWidth = width;
-                element.style.borderRightWidth = width;
-                element.style.borderTopWidth = width;
-                element.style.borderBottomWidth = width;
-                element.style.borderLeftColor = color;
-                element.style.borderRightColor = color;
-                element.style.borderTopColor = color;
-                element.style.borderBottomColor = color;
-            }
-
-            protected void PrepareWindow(ASMLiteWindow owner)
-            {
-                Owner = owner;
-                titleContent = GUIContent.none;
-                minSize = new Vector2(120f, 60f);
-                maxSize = new Vector2(10000f, 10000f);
-            }
-
-            protected void ShowOverlayWindow(Rect rect)
-            {
-                if (!_hasBeenShown)
-                {
-                    position = rect;
-                    ShowAuxWindow();
-                    position = rect;
-                    _hasBeenShown = true;
-                    return;
-                }
-
-                if (!HasMeaningfulPositionChange(position, rect))
-                    return;
-
-                position = rect;
-                Repaint();
-            }
-
-            private static bool HasMeaningfulPositionChange(Rect current, Rect next)
-            {
-                return Mathf.Abs(current.x - next.x) > PositionSyncEpsilon
-                    || Mathf.Abs(current.y - next.y) > PositionSyncEpsilon
-                    || Mathf.Abs(current.width - next.width) > PositionSyncEpsilon
-                    || Mathf.Abs(current.height - next.height) > PositionSyncEpsilon;
-            }
-
-            protected virtual void OnDisable()
-            {
-                _hasBeenShown = false;
-            }
-        }
-
-        private sealed class VisibleAutomationStatusOverlayWindow : VisibleAutomationOverlayPopupWindowBase
-        {
-            private VisualElement _panel;
-            private VisualElement _accent;
-            private Label _titleLabel;
-            private Label _metaLabel;
-            private Label _stepLabel;
-            private VisualElement _badge;
-            private Label _badgeLabel;
-
-            internal static VisibleAutomationStatusOverlayWindow Create(ASMLiteWindow owner)
-            {
-                var window = CreateInstance<VisibleAutomationStatusOverlayWindow>();
-                window.PrepareWindow(owner);
-                return window;
-            }
-
-            public void CreateGUI()
-            {
-                rootVisualElement.style.backgroundColor = new Color(0f, 0f, 0f, 0f);
-                rootVisualElement.style.paddingLeft = 0f;
-                rootVisualElement.style.paddingRight = 0f;
-                rootVisualElement.style.paddingTop = 0f;
-                rootVisualElement.style.paddingBottom = 0f;
-                rootVisualElement.pickingMode = PickingMode.Ignore;
-
-                _panel = new VisualElement { pickingMode = PickingMode.Ignore };
-                _panel.style.flexDirection = FlexDirection.Column;
-                _panel.style.flexGrow = 1f;
-                _panel.style.overflow = Overflow.Hidden;
-                rootVisualElement.Add(_panel);
-
-                _accent = new VisualElement { pickingMode = PickingMode.Ignore };
-                _accent.style.height = 4f;
-                _panel.Add(_accent);
-
-                var body = new VisualElement { pickingMode = PickingMode.Ignore };
-                body.style.flexDirection = FlexDirection.Column;
-                body.style.flexGrow = 1f;
-                body.style.paddingLeft = 16f;
-                body.style.paddingRight = 16f;
-                body.style.paddingTop = 14f;
-                body.style.paddingBottom = 14f;
-                _panel.Add(body);
-
-                var headerRow = new VisualElement { pickingMode = PickingMode.Ignore };
-                headerRow.style.flexDirection = FlexDirection.Row;
-                headerRow.style.alignItems = Align.FlexStart;
-                body.Add(headerRow);
-
-                var titleColumn = new VisualElement { pickingMode = PickingMode.Ignore };
-                titleColumn.style.flexDirection = FlexDirection.Column;
-                titleColumn.style.flexGrow = 1f;
-                titleColumn.style.marginRight = 12f;
-                headerRow.Add(titleColumn);
-
-                _titleLabel = new Label { pickingMode = PickingMode.Ignore };
-                _titleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-                titleColumn.Add(_titleLabel);
-
-                _metaLabel = new Label { pickingMode = PickingMode.Ignore };
-                titleColumn.Add(_metaLabel);
-
-                _badge = new VisualElement { pickingMode = PickingMode.Ignore };
-                _badge.style.minWidth = 96f;
-                _badge.style.height = 22f;
-                _badge.style.justifyContent = Justify.Center;
-                _badge.style.alignItems = Align.Center;
-                _badge.style.paddingLeft = 10f;
-                _badge.style.paddingRight = 10f;
-                headerRow.Add(_badge);
-
-                _badgeLabel = new Label { pickingMode = PickingMode.Ignore };
-                _badgeLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-                _badge.Add(_badgeLabel);
-
-                _stepLabel = new Label { pickingMode = PickingMode.Ignore };
-                _stepLabel.style.whiteSpace = WhiteSpace.Normal;
-                _stepLabel.style.marginTop = 12f;
-                _stepLabel.style.flexGrow = 1f;
-                body.Add(_stepLabel);
-            }
-
-            internal void SyncFromOwner(ASMLiteWindow owner, Rect rect)
-            {
-                if (owner == null)
-                    return;
-
-                PrepareWindow(owner);
-                ShowOverlayWindow(rect);
-                if (_panel == null)
-                    return;
-
-                GetVisibleAutomationOverlayPalette(
-                    owner._visibleAutomationOverlayState,
-                    out Color accentColor,
-                    out Color backgroundColor,
-                    out Color borderColor,
-                    out Color badgeColor,
-                    out Color badgeTextColor);
-
-                bool presentationMode = owner._visibleAutomationOverlayPresentationMode;
-                _panel.style.backgroundColor = backgroundColor;
-                ApplyBorder(_panel, borderColor);
-                _accent.style.backgroundColor = accentColor;
-                _titleLabel.text = string.IsNullOrWhiteSpace(owner._visibleAutomationOverlayTitle)
-                    ? "ASM-Lite visible smoke test"
-                    : owner._visibleAutomationOverlayTitle;
-                _titleLabel.style.fontSize = presentationMode ? 15 : 12;
-                _titleLabel.style.color = Color.white;
-
-                string metaText = owner.BuildVisibleAutomationOverlayMetaText();
-                _metaLabel.text = metaText;
-                _metaLabel.style.display = string.IsNullOrEmpty(metaText) ? DisplayStyle.None : DisplayStyle.Flex;
-                _metaLabel.style.fontSize = presentationMode ? 11 : 10;
-                _metaLabel.style.color = new Color(0.74f, 0.82f, 0.91f, 0.96f);
-
-                _stepLabel.text = owner._visibleAutomationOverlayStep;
-                _stepLabel.style.fontSize = presentationMode ? 16 : 12;
-                _stepLabel.style.color = new Color(0.95f, 0.97f, 0.99f, 1f);
-
-                _badge.style.backgroundColor = badgeColor;
-                _badgeLabel.text = GetVisibleAutomationOverlayStatusLabel(owner._visibleAutomationOverlayState);
-                _badgeLabel.style.fontSize = presentationMode ? 11 : 10;
-                _badgeLabel.style.color = badgeTextColor;
-            }
-        }
-
-        private sealed class VisibleAutomationChecklistOverlayWindow : VisibleAutomationOverlayPopupWindowBase
-        {
-            private VisualElement _panel;
-            private VisualElement _accent;
-            private Label _titleLabel;
-            private Label _metaLabel;
-            private ScrollView _scrollView;
-            private VisualElement _itemsContainer;
-            private readonly List<VisibleAutomationChecklistVisualRefs> _itemVisuals = new List<VisibleAutomationChecklistVisualRefs>();
-
-            internal static VisibleAutomationChecklistOverlayWindow Create(ASMLiteWindow owner)
-            {
-                var window = CreateInstance<VisibleAutomationChecklistOverlayWindow>();
-                window.PrepareWindow(owner);
-                return window;
-            }
-
-            public void CreateGUI()
-            {
-                rootVisualElement.style.backgroundColor = new Color(0f, 0f, 0f, 0f);
-                rootVisualElement.pickingMode = PickingMode.Ignore;
-
-                _panel = new VisualElement { pickingMode = PickingMode.Ignore };
-                _panel.style.flexDirection = FlexDirection.Column;
-                _panel.style.flexGrow = 1f;
-                _panel.style.overflow = Overflow.Hidden;
-                rootVisualElement.Add(_panel);
-
-                _accent = new VisualElement { pickingMode = PickingMode.Ignore };
-                _accent.style.height = 5f;
-                _panel.Add(_accent);
-
-                var body = new VisualElement { pickingMode = PickingMode.Ignore };
-                body.style.flexDirection = FlexDirection.Column;
-                body.style.flexGrow = 1f;
-                body.style.paddingLeft = 12f;
-                body.style.paddingRight = 10f;
-                body.style.paddingTop = 12f;
-                body.style.paddingBottom = 12f;
-                _panel.Add(body);
-
-                _titleLabel = new Label("Visible Smoke Checklist") { pickingMode = PickingMode.Ignore };
-                _titleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-                body.Add(_titleLabel);
-
-                _metaLabel = new Label { pickingMode = PickingMode.Ignore };
-                _metaLabel.style.marginTop = 2f;
-                body.Add(_metaLabel);
-
-                _scrollView = new ScrollView(ScrollViewMode.Vertical)
-                {
-                    pickingMode = PickingMode.Ignore,
-                };
-                _scrollView.style.flexGrow = 1f;
-                _scrollView.style.marginTop = 10f;
-                _scrollView.style.paddingRight = 2f;
-                _scrollView.verticalScrollerVisibility = ScrollerVisibility.AlwaysVisible;
-                _scrollView.horizontalScrollerVisibility = ScrollerVisibility.Hidden;
-                body.Add(_scrollView);
-
-                _itemsContainer = new VisualElement { pickingMode = PickingMode.Ignore };
-                _itemsContainer.style.flexDirection = FlexDirection.Column;
-                _itemsContainer.style.flexGrow = 1f;
-                _scrollView.Add(_itemsContainer);
-            }
-
-            internal void SyncFromOwner(ASMLiteWindow owner, Rect rect)
-            {
-                if (owner == null)
-                    return;
-
-                PrepareWindow(owner);
-                ShowOverlayWindow(rect);
-                if (_panel == null)
-                    return;
-
-                bool presentationMode = owner._visibleAutomationOverlayPresentationMode;
-                int totalItems = owner._visibleAutomationChecklistItems.Length;
-                int completedItems = owner.CountChecklistItemsWithState(VisibleAutomationChecklistItemState.Completed);
-
-                _panel.style.backgroundColor = new Color(0.05f, 0.07f, 0.09f, 0.96f);
-                ApplyBorder(_panel, new Color(0.14f, 0.39f, 0.43f, 0.96f));
-                _accent.style.backgroundColor = new Color(0.18f, 0.65f, 0.70f, 1f);
-
-                _titleLabel.text = "Visible Smoke Checklist";
-                _titleLabel.style.fontSize = presentationMode ? 13 : 11;
-                _titleLabel.style.color = Color.white;
-
-                _metaLabel.text = $"Completed {completedItems}/{totalItems} • Scroll for full test list";
-                _metaLabel.style.fontSize = presentationMode ? 10 : 9;
-                _metaLabel.style.color = new Color(0.76f, 0.84f, 0.92f, 0.95f);
-
-                if (_scrollView != null)
-                    _scrollView.style.marginTop = presentationMode ? 12f : 10f;
-
-                EnsureVisualCount(totalItems);
-                double now = EditorApplication.timeSinceStartup;
-                for (int i = 0; i < totalItems; i++)
-                    UpdateItemVisual(owner, _itemVisuals[i], i, now, totalItems);
-            }
-
-            private void EnsureVisualCount(int totalItems)
-            {
-                if (_itemsContainer == null)
-                    return;
-
-                while (_itemVisuals.Count > totalItems)
-                {
-                    int last = _itemVisuals.Count - 1;
-                    _itemVisuals[last].Root.RemoveFromHierarchy();
-                    _itemVisuals.RemoveAt(last);
-                }
-
-                while (_itemVisuals.Count < totalItems)
-                {
-                    var refs = CreateChecklistVisual();
-                    _itemsContainer.Add(refs.Root);
-                    _itemVisuals.Add(refs);
-                }
-            }
-
-            private static VisibleAutomationChecklistVisualRefs CreateChecklistVisual()
-            {
-                var refs = new VisibleAutomationChecklistVisualRefs();
-                refs.Root = new VisualElement { pickingMode = PickingMode.Ignore };
-                refs.Root.style.flexDirection = FlexDirection.Row;
-                refs.Root.style.alignItems = Align.Stretch;
-                refs.Root.style.flexGrow = 1f;
-                refs.Root.style.minHeight = VisibleAutomationChecklistCompactItemHeight;
-                refs.Root.style.marginBottom = 6f;
-                refs.Root.style.overflow = Overflow.Hidden;
-
-                refs.Accent = new VisualElement { pickingMode = PickingMode.Ignore };
-                refs.Accent.style.width = 4f;
-                refs.Accent.style.flexShrink = 0f;
-                refs.Root.Add(refs.Accent);
-
-                var content = new VisualElement { pickingMode = PickingMode.Ignore };
-                content.style.flexDirection = FlexDirection.Column;
-                content.style.flexGrow = 1f;
-                content.style.paddingLeft = 9f;
-                content.style.paddingRight = 8f;
-                content.style.paddingTop = 7f;
-                content.style.paddingBottom = 5f;
-                refs.Root.Add(content);
-
-                var topRow = new VisualElement { pickingMode = PickingMode.Ignore };
-                topRow.style.flexDirection = FlexDirection.Row;
-                topRow.style.alignItems = Align.FlexStart;
-                topRow.style.flexGrow = 1f;
-                content.Add(topRow);
-
-                refs.Glyph = new Label { pickingMode = PickingMode.Ignore };
-                refs.Glyph.style.width = 20f;
-                refs.Glyph.style.minWidth = 20f;
-                refs.Glyph.style.marginRight = 6f;
-                refs.Glyph.style.unityFontStyleAndWeight = FontStyle.Bold;
-                refs.Glyph.style.unityTextAlign = TextAnchor.UpperCenter;
-                refs.Glyph.style.whiteSpace = WhiteSpace.NoWrap;
-                topRow.Add(refs.Glyph);
-
-                refs.Text = new Label { pickingMode = PickingMode.Ignore };
-                refs.Text.style.flexGrow = 1f;
-                refs.Text.style.whiteSpace = WhiteSpace.Normal;
-                refs.Text.style.unityTextAlign = TextAnchor.UpperLeft;
-                refs.Text.style.marginRight = 6f;
-                topRow.Add(refs.Text);
-
-                refs.Badge = new VisualElement { pickingMode = PickingMode.Ignore };
-                refs.Badge.style.minWidth = 52f;
-                refs.Badge.style.height = 18f;
-                refs.Badge.style.justifyContent = Justify.Center;
-                refs.Badge.style.alignItems = Align.Center;
-                refs.Badge.style.paddingLeft = 6f;
-                refs.Badge.style.paddingRight = 6f;
-                refs.Badge.style.flexShrink = 0f;
-                topRow.Add(refs.Badge);
-
-                refs.BadgeLabel = new Label { pickingMode = PickingMode.Ignore };
-                refs.BadgeLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-                refs.BadgeLabel.style.unityTextAlign = TextAnchor.MiddleCenter;
-                refs.BadgeLabel.style.whiteSpace = WhiteSpace.NoWrap;
-                refs.Badge.Add(refs.BadgeLabel);
-
-                refs.StepLabel = new Label { pickingMode = PickingMode.Ignore };
-                refs.StepLabel.style.marginTop = 3f;
-                refs.StepLabel.style.whiteSpace = WhiteSpace.NoWrap;
-                refs.StepLabel.style.unityTextAlign = TextAnchor.LowerLeft;
-                content.Add(refs.StepLabel);
-                return refs;
-            }
-
-            private static void UpdateItemVisual(ASMLiteWindow owner, VisibleAutomationChecklistVisualRefs refs, int itemIndex, double now, int totalItems)
-            {
-                string itemLabel = owner._visibleAutomationChecklistItems[itemIndex];
-                var itemState = owner._visibleAutomationChecklistStates[itemIndex];
-                double changedAt = itemIndex < owner._visibleAutomationChecklistStateChangedAt.Length
-                    ? owner._visibleAutomationChecklistStateChangedAt[itemIndex]
-                    : now;
-                double stateAgeSeconds = Mathf.Max(0f, (float)(now - changedAt));
-
-                GetVisibleAutomationChecklistItemPalette(
-                    itemState,
-                    stateAgeSeconds,
-                    now,
-                    owner._visibleAutomationOverlayPresentationMode,
-                    out Color backgroundColor,
-                    out Color borderColor,
-                    out Color accentColor,
-                    out Color textColor,
-                    out Color badgeColor,
-                    out Color badgeTextColor,
-                    out Color glyphColor);
-
-                refs.Root.style.backgroundColor = backgroundColor;
-                ApplyBorder(refs.Root, borderColor);
-                refs.Root.style.minHeight = owner._visibleAutomationOverlayPresentationMode ? 48f : VisibleAutomationChecklistCompactItemHeight;
-                refs.Root.style.marginBottom = itemIndex < totalItems - 1 ? 6f : 0f;
-                refs.Accent.style.backgroundColor = accentColor;
-                refs.Glyph.text = GetVisibleAutomationChecklistItemGlyph(itemState);
-                refs.Glyph.style.fontSize = owner._visibleAutomationOverlayPresentationMode ? 16 : 14;
-                refs.Glyph.style.color = glyphColor;
-
-                refs.Text.text = itemLabel;
-                refs.Text.style.fontSize = owner._visibleAutomationOverlayPresentationMode ? 12 : 11;
-                refs.Text.style.color = textColor;
-
-                refs.Badge.style.backgroundColor = badgeColor;
-                refs.BadgeLabel.text = GetVisibleAutomationChecklistItemStatusLabel(itemState);
-                refs.BadgeLabel.style.fontSize = owner._visibleAutomationOverlayPresentationMode ? 9 : 8;
-                refs.BadgeLabel.style.color = badgeTextColor;
-
-                refs.StepLabel.text = $"Step {itemIndex + 1}";
-                refs.StepLabel.style.fontSize = owner._visibleAutomationOverlayPresentationMode ? 9 : 8;
-                refs.StepLabel.style.color = new Color(0.72f, 0.78f, 0.86f, 0.92f);
-            }
-        }
-
-        private sealed class VisibleAutomationCompletionReviewOverlayWindow : VisibleAutomationOverlayPopupWindowBase
-        {
-            private VisualElement _panel;
-            private VisualElement _accent;
-            private Label _titleLabel;
-            private Label _messageLabel;
-            private Label _hintLabel;
-            private Button _finishButton;
-
-            internal static VisibleAutomationCompletionReviewOverlayWindow Create(ASMLiteWindow owner)
-            {
-                var window = CreateInstance<VisibleAutomationCompletionReviewOverlayWindow>();
-                window.PrepareWindow(owner);
-                return window;
-            }
-
-            public void CreateGUI()
-            {
-                rootVisualElement.style.backgroundColor = new Color(0f, 0f, 0f, 0f);
-                rootVisualElement.style.paddingLeft = 0f;
-                rootVisualElement.style.paddingRight = 0f;
-                rootVisualElement.style.paddingTop = 0f;
-                rootVisualElement.style.paddingBottom = 0f;
-
-                _panel = new VisualElement();
-                _panel.style.flexDirection = FlexDirection.Column;
-                _panel.style.flexGrow = 1f;
-                _panel.style.overflow = Overflow.Hidden;
-                rootVisualElement.Add(_panel);
-
-                _accent = new VisualElement();
-                _accent.style.height = 5f;
-                _panel.Add(_accent);
-
-                var body = new VisualElement();
-                body.style.flexDirection = FlexDirection.Column;
-                body.style.flexGrow = 1f;
-                body.style.paddingLeft = 18f;
-                body.style.paddingRight = 18f;
-                body.style.paddingTop = 16f;
-                body.style.paddingBottom = 16f;
-                _panel.Add(body);
-
-                _titleLabel = new Label();
-                _titleLabel.style.unityFontStyleAndWeight = FontStyle.Bold;
-                _titleLabel.style.fontSize = 15;
-                _titleLabel.style.color = Color.white;
-                _titleLabel.style.whiteSpace = WhiteSpace.Normal;
-                body.Add(_titleLabel);
-
-                _messageLabel = new Label();
-                _messageLabel.style.marginTop = 10f;
-                _messageLabel.style.whiteSpace = WhiteSpace.Normal;
-                _messageLabel.style.flexGrow = 1f;
-                _messageLabel.style.color = new Color(0.92f, 0.96f, 0.99f, 1f);
-                _messageLabel.style.fontSize = 12;
-                body.Add(_messageLabel);
-
-                _hintLabel = new Label();
-                _hintLabel.style.marginTop = 10f;
-                _hintLabel.style.color = new Color(0.77f, 0.84f, 0.91f, 0.96f);
-                _hintLabel.style.fontSize = 10;
-                _hintLabel.style.whiteSpace = WhiteSpace.Normal;
-                body.Add(_hintLabel);
-
-                _finishButton = new Button(() => Owner?.AcknowledgeVisibleAutomationCompletionReview())
-                {
-                    text = "Accept and close"
-                };
-                _finishButton.style.marginTop = 14f;
-                _finishButton.style.height = 28f;
-                _finishButton.style.unityFontStyleAndWeight = FontStyle.Bold;
-                body.Add(_finishButton);
-            }
-
-            internal void SyncFromOwner(ASMLiteWindow owner, Rect rect)
-            {
-                if (owner == null)
-                    return;
-
-                PrepareWindow(owner);
-                ShowOverlayWindow(rect);
-                if (_panel == null)
-                    return;
-
-                _panel.style.backgroundColor = new Color(0.06f, 0.09f, 0.12f, 0.98f);
-                ApplyBorder(_panel, new Color(0.24f, 0.53f, 0.62f, 0.98f));
-                _accent.style.backgroundColor = new Color(0.22f, 0.74f, 0.83f, 1f);
-
-                _titleLabel.text = string.IsNullOrWhiteSpace(owner._visibleAutomationCompletionReviewTitle)
-                    ? "Visible smoke results ready"
-                    : owner._visibleAutomationCompletionReviewTitle;
-                _messageLabel.text = owner._visibleAutomationCompletionReviewMessage ?? string.Empty;
-
-                _hintLabel.text = "Review the overlays before exiting, then click Accept and close to approve this visible smoke run.";
-            }
-        }
 
         // ── Nested types ──────────────────────────────────────────────────────
 
