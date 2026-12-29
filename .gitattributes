@@ -1,3 +1,7 @@
 *.sh text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+
+# CI compares the SDK files byte-for-byte with the pinned VRChat archives.
+Tools/ci/unity-project/Packages/com.vrchat.base/** -text
+Tools/ci/unity-project/Packages/com.vrchat.avatars/** -text
