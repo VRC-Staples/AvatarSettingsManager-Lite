@@ -15,6 +15,9 @@ UNITY_PATH="${UNITY_PATH:-Tools/ci/unity-project/UnityManaged}"
 PACKAGE_PATH="${PACKAGE_PATH:-Packages/com.staples.asm-lite}"
 CI_PROJECT_PATH="${CI_PROJECT_PATH:-Tools/ci/unity-project}"
 
+# Unity 2022.3 uses C# 9; netstandard2.1 otherwise defaults to C# 8.
+UNITY_CSHARP_VERSION=9.0
+
 VRC_SDK_BASE="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.base/Runtime/VRCSDK/Plugins/VRCSDKBase.dll"
 VRC_SDK_BASE_EDITOR="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.base/Runtime/VRCSDK/Plugins/VRCSDKBase-Editor.dll"
 VRC_SDK3A="${REPO_ROOT}/${CI_PROJECT_PATH}/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A.dll"
@@ -28,6 +31,7 @@ cat > "${OUT_DIR}/ASMLite.Runtime.csproj" <<CSPROJ
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>${UNITY_CSHARP_VERSION}</LangVersion>
     <Nullable>disable</Nullable>
     <NoWarn>CS0649;CS0414</NoWarn>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
@@ -57,6 +61,7 @@ cat > "${OUT_DIR}/ASMLite.Editor.csproj" <<CSPROJ
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>${UNITY_CSHARP_VERSION}</LangVersion>
     <Nullable>disable</Nullable>
     <NoWarn>CS0649;CS0414</NoWarn>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
