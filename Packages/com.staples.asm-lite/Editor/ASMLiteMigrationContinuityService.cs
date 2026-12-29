@@ -38,6 +38,7 @@ namespace ASMLite.Editor
                 string customInstallPath,
                 bool useParameterExclusions,
                 string[] excludedParameterNames,
+                bool includeGoGoLocoEmoteParameters,
                 bool useVendorizedGeneratedAssets,
                 string vendorizedGeneratedAssetsPath)
             {
@@ -64,6 +65,7 @@ namespace ASMLite.Editor
                 CustomInstallPath = useCustomInstallPath ? NormalizeInstallPath(customInstallPath) : string.Empty;
                 UseParameterExclusions = useParameterExclusions;
                 ExcludedParameterNames = SanitizeExcludedParameterNames(excludedParameterNames);
+                IncludeGoGoLocoEmoteParameters = includeGoGoLocoEmoteParameters;
                 UseVendorizedGeneratedAssets = useVendorizedGeneratedAssets;
                 VendorizedGeneratedAssetsPath = NormalizeOptionalString(vendorizedGeneratedAssetsPath);
             }
@@ -91,6 +93,7 @@ namespace ASMLite.Editor
             internal string CustomInstallPath { get; }
             internal bool UseParameterExclusions { get; }
             internal string[] ExcludedParameterNames { get; }
+            internal bool IncludeGoGoLocoEmoteParameters { get; }
             internal bool UseVendorizedGeneratedAssets { get; }
             internal string VendorizedGeneratedAssetsPath { get; }
         }
@@ -151,6 +154,7 @@ namespace ASMLite.Editor
                 component.customInstallPath,
                 component.useParameterExclusions,
                 component.excludedParameterNames,
+                component.includeGoGoLocoEmoteParameters,
                 component.useVendorizedGeneratedAssets,
                 component.vendorizedGeneratedAssetsPath);
         }
@@ -183,6 +187,7 @@ namespace ASMLite.Editor
             component.customInstallPath = snapshot.CustomInstallPath;
             component.useParameterExclusions = snapshot.UseParameterExclusions;
             component.excludedParameterNames = SanitizeExcludedParameterNames(snapshot.ExcludedParameterNames);
+            component.includeGoGoLocoEmoteParameters = snapshot.IncludeGoGoLocoEmoteParameters;
             component.useVendorizedGeneratedAssets = snapshot.UseVendorizedGeneratedAssets;
             component.vendorizedGeneratedAssetsPath = snapshot.VendorizedGeneratedAssetsPath;
         }
@@ -252,6 +257,7 @@ namespace ASMLite.Editor
                     normalizedPrefix,
                     currentSnapshot.UseParameterExclusions,
                     currentSnapshot.ExcludedParameterNames,
+                    currentSnapshot.IncludeGoGoLocoEmoteParameters,
                     currentSnapshot.UseVendorizedGeneratedAssets,
                     currentSnapshot.VendorizedGeneratedAssetsPath);
                 ApplyCustomizationSnapshot(component, adoptedSnapshot);
@@ -360,22 +366,20 @@ namespace ASMLite.Editor
         internal static ASMLiteBuilder.BackupNamePlan BuildBackupNamePlan(
             int slotCount,
             List<VRCExpressionParameters.Parameter> avatarParams,
-            string[] existingParamNames,
+            VRCExpressionParameters.Parameter[] existingParameters,
             ASMLiteToggleNameBroker.GlobalParamMapping[] brokerMappings,
             HashSet<string> excludedCanonicalNames)
         {
-            avatarParams ??= new List<VRCExpressionParameters.Parameter>();
-
-            var avatarParamNames = new List<string>(avatarParams.Count);
-            var avatarParamSet = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < avatarParams.Count; i++)
+            var sources = new List<VRCExpressionParameters.Parameter>(avatarParams.Count);
+            var sourceTypes = new Dictionary<string, VRCExpressionParameters.ValueType>(StringComparer.Ordinal);
+            foreach (var param in avatarParams)
             {
-                var param = avatarParams[i];
                 if (param == null || string.IsNullOrWhiteSpace(param.name))
                     continue;
 
-                if (avatarParamSet.Add(param.name))
-                    avatarParamNames.Add(param.name);
+                // Match AddSlotLayer: the first discovered parameter owns this name.
+                if (sourceTypes.TryAdd(param.name, param.valueType))
+                    sources.Add(param);
             }
 
             var mappingByOriginal = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -393,15 +397,15 @@ namespace ASMLite.Editor
                 }
             }
 
-            var names = new List<string>(slotCount * avatarParamNames.Count);
+            var backups = new List<VRCExpressionParameters.Parameter>(slotCount * sources.Count);
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int slot = 1; slot <= slotCount; slot++)
             {
-                for (int i = 0; i < avatarParamNames.Count; i++)
+                foreach (var source in sources)
                 {
-                    string name = $"ASMLite_Bak_S{slot}_{avatarParamNames[i]}";
-                    if (seen.Add(name))
-                        names.Add(name);
+                    string name = $"ASMLite_Bak_S{slot}_{source.name}";
+                    seen.Add(name);
+                    backups.Add(CreateSavedBackup(name, source));
                 }
             }
 
@@ -409,13 +413,12 @@ namespace ASMLite.Editor
             int unmatchedCount = 0;
             int malformedCount = 0;
             var bindings = new List<ASMLiteBuilder.LegacyAliasBinding>();
-            var seenBindings = new HashSet<string>(StringComparer.Ordinal);
 
-            if (existingParamNames != null)
+            if (existingParameters != null)
             {
-                for (int i = 0; i < existingParamNames.Length; i++)
+                foreach (var existing in existingParameters)
                 {
-                    string existingName = existingParamNames[i];
+                    string existingName = existing?.name;
                     if (string.IsNullOrWhiteSpace(existingName))
                         continue;
                     if (!existingName.StartsWith("ASMLite_Bak_", StringComparison.Ordinal))
@@ -434,79 +437,184 @@ namespace ASMLite.Editor
                         continue;
                     }
 
-                    if (seen.Add(existingName))
-                        names.Add(existingName);
+                    bool unclaimed = seen.Add(existingName);
+                    if (unclaimed)
+                        backups.Add(CreateSavedBackup(existingName, existing));
 
-                    if (!mappingByOriginal.TryGetValue(parsed.SourceParamName, out string assignedSourceName) || string.IsNullOrWhiteSpace(assignedSourceName))
+                    if (!mappingByOriginal.TryGetValue(parsed.SourceParamName, out string assignedSourceName))
                     {
-                        if (!avatarParamSet.Contains(parsed.SourceParamName))
+                        if (!sourceTypes.ContainsKey(parsed.SourceParamName))
                             unmatchedCount++;
                         continue;
                     }
 
-                    if (!avatarParamSet.Contains(assignedSourceName))
+                    if (!sourceTypes.TryGetValue(assignedSourceName, out var assignedType))
                     {
                         unmatchedCount++;
                         continue;
                     }
 
                     mappedCount++;
-                    string bindingKey = parsed.Slot + "\u001F" + assignedSourceName + "\u001F" + existingName;
-                    if (seenBindings.Add(bindingKey))
+                    // Reserve every active canonical cell before wiring aliases. Keep
+                    // incompatible or inactive legacy storage intact, with no driver access.
+                    if (unclaimed && parsed.Slot <= slotCount && existing.valueType == assignedType)
                         bindings.Add(new ASMLiteBuilder.LegacyAliasBinding(parsed.Slot, assignedSourceName, existingName));
                 }
             }
 
-            int mirroredCount = bindings.Count;
-            var report = new ASMLiteBuilder.LegacyAliasContinuityReport(mappedCount, mirroredCount, unmatchedCount, malformedCount);
-            return new ASMLiteBuilder.BackupNamePlan(names, bindings, report);
+            var report = new ASMLiteBuilder.LegacyAliasContinuityReport(mappedCount, bindings.Count, unmatchedCount, malformedCount);
+            return new ASMLiteBuilder.BackupNamePlan(backups, bindings, report);
         }
 
-        internal static string[] GetExistingGeneratedBackupNames()
+        private static VRCExpressionParameters.Parameter CreateSavedBackup(
+            string name, VRCExpressionParameters.Parameter source)
         {
-            var paramsAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            if (paramsAsset?.parameters == null)
-                return Array.Empty<string>();
+            return new VRCExpressionParameters.Parameter
+            {
+                name = name,
+                valueType = source.valueType,
+                defaultValue = source.defaultValue,
+                saved = true,
+                networkSynced = false,
+            };
+        }
 
-            var existing = new string[paramsAsset.parameters.Length];
-            for (int i = 0; i < paramsAsset.parameters.Length; i++)
-                existing[i] = paramsAsset.parameters[i]?.name;
-
-            return existing;
+        private static bool IsGeneratedSourceAsset(VRCAvatarDescriptor avatar, UnityEngine.Object asset)
+        {
+            string path = AssetDatabase.GetAssetPath(asset);
+            string folder = ASMLiteGeneratedOwnershipPolicy.NormalizeAssetPath(System.IO.Path.GetDirectoryName(path));
+            return ASMLiteGeneratedOwnershipPolicy.PathStartsWith(path, ASMLiteAssetPaths.GeneratedDir)
+                || ASMLiteGeneratedAssetMirrorService.IsOwnedWorkingFolder(avatar, folder)
+                || ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(avatar, folder).Success;
         }
 
         internal static int MigrateStaleVRCFuryComponentsWithReport(ASMLiteComponent component)
         {
-            if (component == null)
+            if (component == null || EditorUtility.IsPersistent(component))
                 return 0;
 
-            var go = component.gameObject;
-            var allComponents = go.GetComponents<Component>();
-            var vfComponents = new List<Component>();
-            foreach (var candidate in allComponents)
+            var host = component.gameObject;
+            var avatar = component.GetComponentInParent<VRCAvatarDescriptor>(true);
+            var survivors = new List<MonoBehaviour>();
+            int removedCount = 0;
+            foreach (var candidate in host.GetComponents<MonoBehaviour>())
             {
-                if (candidate == null)
+                if (!ASMLiteFullControllerWiring.IsVrcFuryComponent(candidate))
                     continue;
 
-                string typeName = candidate.GetType().FullName;
-                if (typeName == "VF.Model.VRCFury")
-                    vfComponents.Add(candidate);
+                using var serialized = new SerializedObject(candidate);
+                using var content = ASMLiteFullControllerWiring.GetFullControllerContent(serialized);
+                if (content == null || ASMLiteFullControllerWiring.HasLegacyFeatures(serialized)
+                    || !HasOwnedGeneratedEnrollment(serialized, avatar))
+                    continue;
+
+                bool inherited = PrefabUtility.GetCorrespondingObjectFromSource(candidate) != null;
+                bool duplicate = false;
+                for (int i = 0; i < survivors.Count; i++)
+                {
+                    var survivor = survivors[i];
+                    if (survivor.GetType() != candidate.GetType() || survivor.enabled != candidate.enabled
+                        || survivor.hideFlags != candidate.hideFlags)
+                        continue;
+
+                    using var other = new SerializedObject(survivor);
+                    using var otherContent = ASMLiteFullControllerWiring.GetFullControllerContent(other);
+                    if (!HasEqualFeatureData(content, otherContent))
+                        continue;
+
+                    // Keep inheritable feature data on its source, not as a removal override.
+                    if (!inherited)
+                        UnityEngine.Object.DestroyImmediate(candidate);
+                    else if (PrefabUtility.GetCorrespondingObjectFromSource(survivor) == null)
+                    {
+                        UnityEngine.Object.DestroyImmediate(survivor);
+                        survivors[i] = candidate;
+                    }
+                    else
+                        continue;
+
+                    duplicate = true;
+                    removedCount++;
+                    break;
+                }
+
+                if (!duplicate)
+                    survivors.Add(candidate);
             }
 
-            if (vfComponents.Count <= 1)
-                return 0;
-
-            int removedCount = 0;
-            for (int i = 1; i < vfComponents.Count; i++)
-            {
-                UnityEngine.Object.DestroyImmediate(vfComponents[i]);
-                removedCount++;
-            }
-
-            if (removedCount > 0)
-                EditorUtility.SetDirty(go);
-
+            if (removedCount != 0)
+                EditorUtility.SetDirty(host);
             return removedCount;
+        }
+
+        internal static bool HasOwnedGeneratedEnrollment(SerializedObject serialized, VRCAvatarDescriptor avatar)
+        {
+            bool HasOne(string path)
+            {
+                var array = serialized.FindProperty(path);
+                return array != null && array.isArray && array.arraySize == 1;
+            }
+
+            if (!HasOne(ASMLiteDriftProbe.ControllersArrayPath) || !HasOne(ASMLiteDriftProbe.MenuArrayPath)
+                || !HasOne(ASMLiteDriftProbe.ParametersArrayPath))
+                return false;
+
+            var fxType = serialized.FindProperty(ASMLiteDriftProbe.ControllerTypePath);
+            if (fxType == null || fxType.intValue != 5)
+                return false;
+
+            string fx = ASMLiteFullControllerWiring.ReadAssetReferencePath(serialized.FindProperty(ASMLiteDriftProbe.ControllerObjectRefPath));
+            if (Path.GetFileName(fx) != Path.GetFileName(ASMLiteAssetPaths.FXController))
+                return false;
+
+            string directory = ASMLiteGeneratedOwnershipPolicy.NormalizeAssetPath(Path.GetDirectoryName(fx));
+            string menu = ASMLiteAssetPaths.InGeneratedDirectory(directory, ASMLiteAssetPaths.Menu);
+            string parameters = ASMLiteAssetPaths.InGeneratedDirectory(directory, ASMLiteAssetPaths.ExprParams);
+            if (ASMLiteFullControllerWiring.ReadAssetReferencePath(serialized.FindProperty(ASMLiteDriftProbe.MenuObjectRefPath)) != menu
+                || !IsMatchingOrEmpty(ASMLiteDriftProbe.ControllerMirrorPath, fx)
+                || !IsMatchingOrEmpty(ASMLiteDriftProbe.MenuMirrorPath, menu)
+                || !IsMatchingOrEmpty(ASMLiteDriftProbe.ParametersMirrorPath, parameters))
+                return false;
+
+            bool hasParameters = false;
+            foreach (string path in new[] { ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath })
+            {
+                if (!IsMatchingOrEmpty(path, parameters))
+                    return false;
+                hasParameters |= ASMLiteFullControllerWiring.ReadAssetReferencePath(serialized.FindProperty(path)) == parameters;
+            }
+
+            return hasParameters && (directory == ASMLiteAssetPaths.GeneratedDir
+                || (ASMLiteGeneratedOwnershipPolicy.PathStartsWith(directory, ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot)
+                    && (ASMLiteGeneratedAssetMirrorService.IsOwnedWorkingFolder(avatar, directory)
+                        || ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(avatar, directory).Success)));
+
+            bool IsMatchingOrEmpty(string propertyPath, string expected)
+            {
+                var property = serialized.FindProperty(propertyPath);
+                return property == null || (property.propertyType == SerializedPropertyType.ObjectReference
+                    && (ASMLiteFullControllerWiring.ReadAssetReferencePath(property) == expected
+                        || (property.objectReferenceValue == null && property.objectReferenceInstanceIDValue == 0)));
+            }
+        }
+
+        private static bool HasEqualFeatureData(SerializedProperty left, SerializedProperty right)
+        {
+            // Compare fields, not SerializeReference IDs (which are local to each host component).
+            using var a = left.Copy();
+            using var b = right.Copy();
+            int depth = left.depth + 1;
+            bool hasA = a.Next(true) && a.depth == depth;
+            bool hasB = b.Next(true) && b.depth == depth;
+            while (hasA && hasB)
+            {
+                if (a.name != b.name || !SerializedProperty.DataEquals(a, b))
+                    return false;
+                hasA = a.Next(false) && a.depth == depth;
+                hasB = b.Next(false) && b.depth == depth;
+            }
+            return hasA == hasB;
         }
 
         internal static ASMLiteBuilder.RebuildMigrationReport PrepareRevertedDeliveryRebuild(ASMLiteComponent component)
@@ -523,6 +631,26 @@ namespace ASMLite.Editor
             bool avatarDescriptorFound = avDesc != null;
             var cleanup = CleanUpAvatarAssetsWithReport(avDesc);
             return new ASMLiteBuilder.RebuildMigrationReport(staleVfRemoved, cleanup, componentMissing: false, avatarDescriptorFound: avatarDescriptorFound);
+        }
+
+        internal static int UnlinkGeneratedFxLayers(AnimatorController controller)
+        {
+            // RemoveLayer destroys hidden state machines. A rollback snapshot
+            // holds references to those same subassets, not a deep graph copy.
+            var layers = controller.layers;
+            int kept = 0;
+            for (int i = 0; i < layers.Length; i++)
+            {
+                if (!ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer(layers[i]))
+                    layers[kept++] = layers[i];
+            }
+            int removed = layers.Length - kept;
+            if (removed != 0)
+            {
+                Array.Resize(ref layers, kept);
+                controller.layers = layers;
+            }
+            return removed;
         }
 
         internal static ASMLiteBuilder.CleanupReport CleanUpAvatarAssetsWithReport(VRCAvatarDescriptor avDesc)
@@ -543,15 +671,10 @@ namespace ASMLite.Editor
                 var ctrl = avDesc.baseAnimationLayers[i].animatorController as AnimatorController;
                 if (ctrl == null)
                     break;
+                if (IsGeneratedSourceAsset(avatar: avDesc, asset: ctrl))
+                    break;
 
-                for (int j = ctrl.layers.Length - 1; j >= 0; j--)
-                {
-                    if (!ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer(ctrl.layers[j]))
-                        continue;
-
-                    ctrl.RemoveLayer(j);
-                    removedFxLayers++;
-                }
+                removedFxLayers = UnlinkGeneratedFxLayers(ctrl);
 
                 bool removed;
                 do
@@ -576,7 +699,8 @@ namespace ASMLite.Editor
             }
 
             var exprParams = avDesc.expressionParameters;
-            if (exprParams != null && exprParams.parameters != null)
+            if (exprParams != null && exprParams.parameters != null
+                && !IsGeneratedSourceAsset(avDesc, exprParams))
             {
                 var filtered = new List<VRCExpressionParameters.Parameter>(exprParams.parameters.Length);
                 foreach (var parameter in exprParams.parameters)
@@ -598,12 +722,13 @@ namespace ASMLite.Editor
             }
 
             var rootMenu = avDesc.expressionsMenu;
-            if (rootMenu != null && rootMenu.controls != null)
+            if (rootMenu != null && rootMenu.controls != null
+                && !IsGeneratedSourceAsset(avDesc, rootMenu))
             {
                 for (int i = rootMenu.controls.Count - 1; i >= 0; i--)
                 {
                     var control = rootMenu.controls[i];
-                    if (!ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control))
+                    if (!ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, avDesc))
                         continue;
 
                     rootMenu.controls.RemoveAt(i);
@@ -777,6 +902,9 @@ namespace ASMLite.Editor
             return remaps;
         }
 
+        internal static bool IsBackupNameForSlot(string backupName, int slot)
+            => TryParseBackupName(backupName, out var parsed) && parsed.Slot == slot;
+
         private static bool TryParseBackupName(string backupName, out ParsedBackupName parsed)
         {
             parsed = default;
@@ -903,8 +1031,8 @@ namespace ASMLite.Editor
             var seen = new HashSet<string>(StringComparer.Ordinal);
             for (int i = 0; i < names.Length; i++)
             {
-                string candidate = NormalizeOptionalString(names[i]);
-                if (string.IsNullOrEmpty(candidate) || !seen.Add(candidate))
+                string candidate = names[i];
+                if (string.IsNullOrWhiteSpace(candidate) || !seen.Add(candidate))
                     continue;
 
                 sanitized.Add(candidate);

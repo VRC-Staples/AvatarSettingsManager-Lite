@@ -6,7 +6,118 @@ All notable changes to ASM-Lite are documented here.
 
 ---
 
-## [Unreleased]
+## [1.2.0] - 2026-12-29
+
+Back up the complete Unity project before you upgrade. Follow the [upgrade steps](README.md#upgrading-from-earlier-versions) in a separate copy.
+If you upgrade from `1.1.0`, this version includes the [maintenance beta changes](#120-beta---2026-10-25) and the fixes below.
+
+### Changed
+
+- Presets now skip `Go/Float` and `Go/VRCEmote` by default so that Load and Clear Preset do not interrupt GoGo Loco emotes.
+  To include those controls again, enable **Back up GoGo Loco emote controls** and rebuild.
+  This change does not exclude the separate `VRCEmote` parameter.
+
+### Fixed
+
+- Rebuilding a recognized `1.1.0` installation repairs links to package menus and keeps the original files for recovery.
+  ASM-Lite still refuses to replace folders it cannot identify.
+- The final parameter check now recognizes the reviewed late callbacks in VRCFury `1.1493.0`, NDMF `1.15.1`, and Modular Avatar `1.19.0`.
+  Unrecognized late processors still stop the build.
+- The parameter checklist and the build now use the same names for VRCFury toggles with duplicate labels.
+  Exclusions preserve spaces and repeated slashes. An ambiguous name no longer selects the wrong setting.
+- Older backup names can no longer overwrite an active slot value for another setting.
+  ASM-Lite keeps incompatible legacy values in storage but does not connect them to Save or Load.
+- Rebuild removes a redundant legacy parameter registration without deleting the object that hosts it.
+  A child named `prms` alone no longer triggers prefab replacement.
+- If an unrelated object conflicts with the install path helper, ASM-Lite stops instead of replacing or deleting that object.
+- If Return to Package Managed fails, ASM-Lite can restore the previous FX state machines and menu references.
+- Cleanup checks for other avatars and imported assets that still use the previous files.
+  If the saved owner scene or prefab still needs them, ASM-Lite keeps the backup and reports its path.
+
+### Tests and CI
+
+- The baked-avatar overflow test now uses the avatar's generated menus and parameters.
+  The manual emulator test excludes VRCFury settings outside the selected subset and checks the exact backup names.
+- The default EditMode run now includes seven previously omitted test methods for snapshots and smoke reports.
+  CI rejects stale or incomplete Unity results. Manual AV3 tests report missing prerequisites instead of passing without a run.
+- Smoke tests preserve earlier results after a restart. Fixture cleanup stops if it cannot identify the objects it created.
+- TLA+ models, Lean proofs, and comparisons with selected code paths cover preset behavior, recovery, and release checks.
+  They do not replace a first build or a test in the VRChat client.
+
+### Known Limitations
+
+- Test VRCFury toggles under the armature on your own avatar. The naming fixes do not establish that ASM-Lite discovers every toggle.
+- A newer build processor can meet the package minimum but still run too late for the final parameter count.
+  Test the versions that VCC installs before you upload.
+
+## [1.2.0-beta.2] - 2026-11-07
+
+### Changed
+
+- The package now appears as **.Staples. - Avatar Settings Manager - Lite**. Its ID remains `com.staples.asm-lite`.
+- The package manifest now matches the `1.2.0-beta.2` tag.
+
+## [1.2.0-beta] - 2026-10-25
+
+This maintenance beta contains the changes since `1.1.0`. It does not replace the stable VCC package.
+The release tag is `1.2.0-beta`; the tested Unity package's filename and internal version remain `1.2.0-beta.1`.
+Back up the complete project and test the beta in a separate copy.
+
+### Added
+
+- Parameter-capacity feedback in the editor and a final count check after avatar build processing.
+  Local backup parameters use no network sync bits, but still count toward the SDK's separate parameter-count limit.
+  An over-limit or unverifiable final count blocks a guarded ASM-Lite build instead of reporting success.
+- Regression coverage for generated-file ownership, rollback, partially initialized VRCFury connections, and parameter-budget checks.
+  Rollback means restoring the assets and references that existed before a failed operation.
+
+### Changed
+
+- Normal attached builds now generate each avatar's output under `Assets/ASM-Lite/<owner>/WorkingAssets`.
+  The package's `GeneratedAssets` folder supplies templates, rather than acting as a shared output folder for every avatar.
+- Generated folders use avatar identity rather than only the display name.
+  Renaming an avatar can retain its owned output, while two avatars with the same name must not share generated files.
+- Controller generation uses configured defaults directly instead of separate `ASMLite_Def_*` parameters.
+  Compatible Clear Preset reset operations share a driver in processed build output to reduce duplicate reset instructions.
+- Optional smoke-test presentation moved out of the normal product window into test-owned code.
+  This keeps test controls separate from the editor used to configure an avatar.
+
+### Fixed
+
+- Rebuild, Vendorize, and Detach retain previous generated assets until the complete operation commits.
+  A failure before commit can restore those assets and their references. A cleanup failure after commit is reported as cleanup failure, not a successful rollback.
+- Rebuild can repair supported empty VRCFury FullController lists without losing the original state if repair fails.
+  FullController is VRCFury's feature for connecting ASM-Lite's generated controller, menus, and parameters to the avatar.
+  Unknown layouts still stop the operation rather than being accepted as a complete installation.
+- Generated-file replacement and cleanup now require matching avatar ownership and expected file contents.
+  A familiar folder name alone is not permission to overwrite another avatar's assets or unrelated user files.
+- Test-fixture recovery preserves its original baseline and reports failed restoration rather than silently accepting changed files as a new baseline.
+  A fixture is the temporary avatar and project state a test creates before checking behavior.
+
+### Tests and CI
+
+- Restored six portable EditMode tests that Unity's category filtering had omitted.
+  Windows-specific file-behavior tests and installed-NDMF-specific tests remain separate from the default portable selection.
+- PlayMode setup now reads the generated assets connected to the test avatar through VRCFury, not unchanged package templates.
+  The `ASMLite_Ctrl`, generated-output ownership, and Save/Load assertions remain in place.
+- Removed a test expectation that required an SDK exception even when the exception never occurred.
+  Unexpected exceptions still fail the tests; they are not broadly suppressed.
+- CI hydrates checksum-verified stock VRChat SDK `3.10.2` packages.
+  Both Unity test launches use `-overrideTextureCompression forceFastCompressor` to avoid the Linux Crunch texture-import crash.
+  This lowers compression quality for test imports without changing SDK source files or their texture metadata.
+- The inventory contains 589 test methods; parameterized methods can produce more than one executed case.
+  [CI run 40171851917](https://github.com/VRC-Staples/AvatarSettingsManager-Lite/actions/runs/40171851917)
+  passed all eight jobs, including the exact expected 618 EditMode and 7 PlayMode cases.
+  This is automated Editor/emulator coverage, not complete real-avatar upgrade or VRChat-client certification.
+
+### Known Limitations
+
+- The armature-toggle discovery issue recorded under `1.1.0` has no confirmed resolution recorded here.
+  Do not treat this beta's automated test results as proof that the issue is fixed.
+
+## [1.1.0] - 2026-05-24
+
+These entries shipped in `1.1.0` but previously remained under the `[Unreleased]` heading.
 
 ### Added
 
@@ -19,11 +130,15 @@ All notable changes to ASM-Lite are documented here.
 - Stable icon fixture registry plus the bundled `FlowArrow` icon fixture used by customization automation and smoke coverage.
 - Parameter backup preset resolver for selecting visible generated/VRCFury-backed parameter groups by stable preset id or exact visible name.
 - Generated-asset ownership, lifecycle, and direct-delivery policy modules that classify package-managed, vendorized, and detached avatar states without mixing ownership boundaries.
-- Expanded EditMode coverage for install-path wiring, root menu overrides, MoveMenu adoption/remap behavior, customization snapshots, lifecycle rollback, package-output isolation, and upload preprocess cleanup boundaries.
-- Expanded smoke/PlayMode coverage for setup matrices, avatar discovery, scaffold state, negative diagnostics, destructive recovery reset, naming/icon/backup combinations, AV3 Save/Load runtime checks, package-resource loading, package-managed generated-reference assertions, suite step timing, fail-fast behavior, console-error failures, and heartbeat/stall/crash host signals.
+- Expanded EditMode coverage for install-path wiring, root menu overrides, MoveMenu adoption/remap behavior, customization snapshots,
+  lifecycle rollback, package-output isolation, and upload preprocess cleanup boundaries.
+- Expanded smoke/PlayMode coverage for setup matrices, avatar discovery, scaffold state, negative diagnostics, destructive recovery reset,
+  naming/icon/backup combinations, AV3 Save/Load runtime checks, package-resource loading, package-managed generated-reference assertions,
+  suite step timing, fail-fast behavior, console-error failures, and heartbeat/stall/crash host signals.
 - Canonical test-suite ledger and CI-derived batch plan covering 530 inventoried package tests across core, integration, smoke protocol, overlay host, visible/manual, and PlayMode review lanes.
 - Generated compatibility summary documenting Unity, VRChat SDK, and VRCFury policy floors with machine-checkable reason codes.
-- CI Asset Hygiene verifier and workflow lane to reject tracked local Test Project payloads, runtime-generated CI Unity `Assets` payloads except `.gitkeep`, generated `bin`/`obj` outputs, generated `.csproj` files, and Unity `Library`/`Temp`/`Logs`/`UserSettings` state.
+- CI Asset Hygiene verifier and workflow lane to reject tracked local Test Project payloads, runtime-generated CI Unity `Assets` payloads except `.gitkeep`,
+  generated `bin`/`obj` outputs, generated `.csproj` files, and Unity `Library`/`Temp`/`Logs`/`UserSettings` state.
 - PlayMode Save/Load CI lane that runs `ASMLite.Tests.PlayMode.ASMLiteAv3SaveLoadRuntimeTests` in the CI Unity project with VRCFury and Lyuma Av3 Emulator available.
 - Unity license serial derivation helper for raw or base64 `.ulf` secrets without printing license contents.
 
@@ -37,7 +152,8 @@ All notable changes to ASM-Lite are documented here.
 - Parameter exclusions now expand across VRCFury toggle mapping pairs (original global name + assigned deterministic name) so either-side exclusion behaves consistently.
 - Visible automation and smoke overlay UX now has clearer suite filters, current-suite/recent-event states, review/monitor copy, live-run spacing, and automatic event monitor opening.
 - Test tree, CI scripts, validators, release gates, and audit docs were reorganized into taxonomy folders with canonical suite-map validation and release-critical result checks.
-- Local CI-equivalent EditMode runner (`Tools/ci/bin/run-editmode-local.sh`) now supports `.env` defaults for Unity credential/license variables, adds local-only Docker Desktop credential helper shim behavior, and enforces bounded timeout handling to fail fast on hangs.
+- Local CI-equivalent EditMode runner (`Tools/ci/bin/run-editmode-local.sh`) now supports `.env` defaults for Unity credential/license variables,
+  adds local-only Docker Desktop credential helper shim behavior, and enforces bounded timeout handling to fail fast on hangs.
 - CI Unity result verification now requires nonzero passing NUnit XML and can fail skipped or inconclusive tests for strict EditMode and PlayMode gates.
 - EditMode and PlayMode CI jobs now verify package-managed generated assets and the shipped prefab stay clean after Unity runs.
 - CI Unity project manifest now declares ASM-Lite as testable and includes VRCFury plus Lyuma Av3 Emulator dependencies for PlayMode runtime coverage.
@@ -156,7 +272,7 @@ All notable changes to ASM-Lite are documented here.
 
 ### Changed
 
-- (Historical for 1.0.5; superseded by the Unreleased revert.) ASM-Lite temporarily removed VRCFury
+- (Historical for 1.0.5; superseded by the 1.0.7 revert.) ASM-Lite temporarily removed VRCFury
   FullController delivery and directly injected FX layers, expression parameters, and menu entries into
   the avatar descriptor at preprocess time (`callbackOrder=-2048`) after VRCFury had merged Toggle parameters.
   This was later reverted back to generated-assets + FullController delivery.

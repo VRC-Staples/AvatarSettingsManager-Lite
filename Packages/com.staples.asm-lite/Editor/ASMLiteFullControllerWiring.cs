@@ -1,23 +1,47 @@
 using System;
 using System.Collections;
+using System.IO;
 using System.Reflection;
 using UnityEditor;
 using UnityEngine;
+using VRC.SDK3.Avatars.Components;
 
 namespace ASMLite.Editor
 {
     internal readonly struct ASMLiteFullControllerReferenceSnapshot
     {
-        internal ASMLiteFullControllerReferenceSnapshot(string controllerAssetPath, string menuAssetPath, string parametersAssetPath)
+        internal ASMLiteFullControllerReferenceSnapshot(string controllerAssetPath, string menuAssetPath, string parametersAssetPath,
+            string controllerMirrorPath, string menuMirrorPath, string parametersMirrorPath,
+            int parametersArraySize, int controllersArraySize, int menusArraySize, MonoBehaviour target = null)
         {
+            Target = target;
             ControllerAssetPath = controllerAssetPath ?? string.Empty;
             MenuAssetPath = menuAssetPath ?? string.Empty;
             ParametersAssetPath = parametersAssetPath ?? string.Empty;
+            ControllerAssetGuid = AssetDatabase.AssetPathToGUID(ControllerAssetPath);
+            MenuAssetGuid = AssetDatabase.AssetPathToGUID(MenuAssetPath);
+            ParametersAssetGuid = AssetDatabase.AssetPathToGUID(ParametersAssetPath);
+            ControllerMirrorGuid = AssetDatabase.AssetPathToGUID(controllerMirrorPath);
+            MenuMirrorGuid = AssetDatabase.AssetPathToGUID(menuMirrorPath);
+            ParametersMirrorGuid = AssetDatabase.AssetPathToGUID(parametersMirrorPath);
+            ParametersArraySize = parametersArraySize;
+            ControllersArraySize = controllersArraySize;
+            MenusArraySize = menusArraySize;
         }
 
+        internal MonoBehaviour Target { get; }
         internal string ControllerAssetPath { get; }
         internal string MenuAssetPath { get; }
         internal string ParametersAssetPath { get; }
+        internal string ControllerAssetGuid { get; }
+        internal string MenuAssetGuid { get; }
+        internal string ParametersAssetGuid { get; }
+        internal string ControllerMirrorGuid { get; }
+        internal string MenuMirrorGuid { get; }
+        internal string ParametersMirrorGuid { get; }
+        internal int ParametersArraySize { get; }
+        internal int ControllersArraySize { get; }
+        internal int MenusArraySize { get; }
     }
 
     /// <summary>
@@ -26,6 +50,11 @@ namespace ASMLite.Editor
     /// </summary>
     internal static class ASMLiteFullControllerWiring
     {
+        internal static event Action<MonoBehaviour, MonoBehaviour> LiveComponentLocalized;
+        // A snapshot can outlive localization of an inherited component. Only follow
+        // replacements made by this wiring service, never another feature on the host.
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<MonoBehaviour, MonoBehaviour> Localized = new();
+
         internal static bool TryRefreshLiveFullControllerWiring(GameObject root, ASMLiteComponent component, string contextLabel)
         {
             var result = TryRefreshLiveFullControllerWiringWithDiagnostics(root, component, contextLabel);
@@ -46,38 +75,8 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] {contextLabel}: Cannot refresh live FullController wiring because the root object was null.");
             }
 
-            if (!ASMLiteBuilder.TryRepairPackageGeneratedFxControllerIfCorrupt(contextLabel + " Generated FX Repair"))
-            {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: ASMLiteAssetPaths.FXController,
-                    remediation: "Repair the generated FX controller before refreshing FullController wiring.",
-                    message: $"[ASM-Lite] {contextLabel}: Generated FX controller repair failed before live FullController refresh.");
-            }
 
-            ConfigurePrefabRoot(root, component);
-
-            var vfType = FindTypeByFullName("VF.Model.VRCFury");
-            if (vfType == null)
-            {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: "VF.Model.VRCFury",
-                    remediation: "Ensure VRCFury assemblies are available before refreshing live FullController wiring.",
-                    message: $"[ASM-Lite] {contextLabel}: VF.Model.VRCFury type was not found while refreshing live FullController wiring.");
-            }
-
-            var vfComponent = root.GetComponent(vfType) as MonoBehaviour;
-            if (vfComponent == null)
-            {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: "VF.Model.VRCFury component",
-                    remediation: "Ensure the live VRCFury component exists after FullController wiring refresh.",
-                    message: $"[ASM-Lite] {contextLabel}: VF.Model.VRCFury component is missing after live FullController wiring refresh.");
-            }
-
-            return ASMLiteBuildDiagnosticResult.Pass();
+            return TryConfigurePrefabRoot(root, component);
         }
 
         internal static ASMLiteBuildDiagnosticResult TryWirePackageGeneratedAssetsWithDiagnostics(ASMLiteComponent component, string contextLabel)
@@ -90,13 +89,6 @@ namespace ASMLite.Editor
                     remediation: "Pass a valid ASMLiteComponent before wiring FullController references.");
             }
 
-            if (!ASMLiteBuilder.TryRepairPackageGeneratedFxControllerIfCorrupt(contextLabel + " FullController Wiring"))
-            {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: ASMLiteAssetPaths.FXController,
-                    remediation: "Repair the generated FX controller before applying FullController wiring.");
-            }
 
             var vfComponent = FindLiveVrcFuryComponent(component.gameObject);
             if (vfComponent == null)
@@ -118,9 +110,9 @@ namespace ASMLite.Editor
                 }
             }
 
-            var fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.FXController);
-            var menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.Menu);
-            var parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ExprParams);
+            var fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.FXController));
+            var menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.Menu));
+            var parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ResolveGeneratedPath(component, ASMLiteAssetPaths.ExprParams));
             if (fxController == null || menu == null || parameters == null)
             {
                 return ASMLiteBuildDiagnosticResult.Fail(
@@ -130,21 +122,8 @@ namespace ASMLite.Editor
                     message: "[ASM-Lite] Generated ASM-Lite assets are missing; FullController wiring cannot be applied.");
             }
 
-            var serializedVf = new SerializedObject(vfComponent);
-            serializedVf.Update();
-
-            var appliedResult = TryApplyFullControllerAssetReferencesWithDiagnostics(
-                serializedVf,
-                component,
-                fxController,
-                menu,
-                parameters);
-            if (!appliedResult.Success)
-                return appliedResult;
-
-            serializedVf.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(vfComponent);
-            return ASMLiteBuildDiagnosticResult.Pass();
+            return TryEditLiveFullControllerWithDiagnostics(vfComponent, serializedVf =>
+                TryApplyFullControllerAssetReferencesWithDiagnostics(serializedVf, component, fxController, menu, parameters));
         }
 
         internal static bool TryClearLiveFullControllerMenuPrefixOverride(ASMLiteComponent component)
@@ -153,9 +132,19 @@ namespace ASMLite.Editor
             if (vfComponent == null)
                 return false;
 
-            var serializedVf = new SerializedObject(vfComponent);
-            serializedVf.Update();
+            return TryEditLiveFullControllerWithDiagnostics(vfComponent, serializedVf =>
+            {
+                var validation = ValidateSingleEnrollment(serializedVf);
+                if (!validation.Success)
+                    return validation;
+                return TryClearMenuPrefixOverride(serializedVf, (MonoBehaviour)serializedVf.targetObject)
+                    ? ASMLiteBuildDiagnosticResult.Pass()
+                    : CreateCriticalPathDiagnostic(ASMLiteDriftProbe.MenuPrefixPath);
+            }).Success;
+        }
 
+        private static bool TryClearMenuPrefixOverride(SerializedObject serializedVf, MonoBehaviour vfComponent)
+        {
             var prefixProperty = serializedVf.FindProperty(ASMLiteDriftProbe.MenuPrefixPath);
             if (prefixProperty == null)
                 return false;
@@ -272,7 +261,8 @@ namespace ASMLite.Editor
 
         internal static bool HasLiveVrcFuryComponent(ASMLiteComponent component)
         {
-            return component != null && FindLiveVrcFuryComponent(component.gameObject) != null;
+            return component != null
+                && (FindLiveVrcFuryComponent(component.gameObject, out bool ambiguous) != null || ambiguous);
         }
 
         internal static ASMLiteBuildDiagnosticResult TrySyncLiveMenuPrefixWithDiagnostics(ASMLiteComponent component)
@@ -294,16 +284,13 @@ namespace ASMLite.Editor
                     remediation: "Ensure a live VRCFury component exists before syncing install-prefix wiring.");
             }
 
-            var serializedVf = new SerializedObject(vfComponent);
-            serializedVf.Update();
-
-            var prefixResult = ASMLiteFullControllerInstallPathHelper.TryApplyMenuPrefixWithDiagnostics(serializedVf, component);
-            if (!prefixResult.Success)
-                return prefixResult;
-
-            serializedVf.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(vfComponent);
-            return ASMLiteBuildDiagnosticResult.Pass();
+            return TryEditLiveFullControllerWithDiagnostics(vfComponent, serializedVf =>
+            {
+                var validation = ValidateSingleEnrollment(serializedVf);
+                return validation.Success
+                    ? ASMLiteFullControllerInstallPathHelper.TryApplyMenuPrefixWithDiagnostics(serializedVf, component)
+                    : validation;
+            });
         }
 
         internal static ASMLiteBuildDiagnosticResult TryRetargetLiveFullControllerGeneratedAssetsWithDiagnostics(
@@ -332,20 +319,6 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] {contextLabel}: Generated-assets directory was blank while retargeting live FullController references.");
             }
 
-            var refreshResult = TryRefreshLiveFullControllerWiringWithDiagnostics(component.gameObject, component, contextLabel);
-            if (!refreshResult.Success)
-                return refreshResult;
-
-            var vfComponent = FindLiveVrcFuryComponent(component.gameObject);
-            if (vfComponent == null)
-            {
-                return ASMLiteBuildDiagnosticResult.Fail(
-                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
-                    contextPath: "VF.Model.VRCFury component",
-                    remediation: "Ensure the live VRCFury component exists before retargeting generated assets.",
-                    message: $"[ASM-Lite] {contextLabel}: Live VF.Model.VRCFury component was missing while retargeting generated assets.");
-            }
-
             var fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.FXController));
             var menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.Menu));
             var parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.ExprParams));
@@ -358,14 +331,58 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] {contextLabel}: Required generated assets were missing under '{normalizedDir}' while retargeting live FullController references.");
             }
 
-            var serializedVf = new SerializedObject(vfComponent);
-            serializedVf.Update();
-            var applyResult = TryApplyFullControllerAssetReferencesWithDiagnostics(serializedVf, component, fxController, menu, parameters);
+            var vfComponent = FindLiveVrcFuryComponent(component.gameObject, out bool ambiguous, normalizedDir);
+            if (ambiguous)
+                return AmbiguousFullController();
+            if (vfComponent == null)
+            {
+                var refreshResult = TryRefreshLiveFullControllerWiringWithDiagnostics(component.gameObject, component, contextLabel);
+                if (!refreshResult.Success)
+                    return refreshResult;
+                vfComponent = FindLiveVrcFuryComponent(component.gameObject);
+            }
+            try
+            {
+                string controllerPath = normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.FXController);
+                string fullPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(Application.dataPath, "..", controllerPath));
+                if (ASMLiteBuilder.CountDanglingLocalFileIds(System.IO.File.ReadAllText(fullPath)) > 0)
+                {
+                    var avatar = component.GetComponentInParent<VRC.SDK3.Avatars.Components.VRCAvatarDescriptor>();
+                    if (!ASMLiteGeneratedAssetMirrorService.IsOwnedWorkingFolder(avatar, normalizedDir))
+                        return ASMLiteBuildDiagnosticResult.Fail(
+                            ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed, controllerPath,
+                            "Rebuild the avatar's own working graph before retargeting. Preserve package templates and unrelated assets.",
+                            $"[ASM-Lite] {contextLabel}: Refusing to repair a corrupted controller outside the avatar-owned working graph.");
+
+                    // Use the existing staged build, not an empty in-place repair that loses payload ownership.
+                    var repairResult = ASMLiteBuilder.TryBuildWithDiagnostics(component, out _);
+                    if (!repairResult.Success)
+                        return repairResult;
+                    fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(controllerPath);
+                    menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.Menu));
+                    parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(normalizedDir + "/" + System.IO.Path.GetFileName(ASMLiteAssetPaths.ExprParams));
+                    vfComponent = FindLiveVrcFuryComponent(component.gameObject);
+                    if (fxController == null || menu == null || parameters == null)
+                        return CreateCriticalPathDiagnostic(controllerPath);
+                }
+            }
+            catch (Exception ex)
+            {
+                return ASMLiteBuildDiagnosticResult.Fail(
+                    ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed, normalizedDir,
+                    "Restore the avatar-owned generated graph before retrying retarget.",
+                    $"[ASM-Lite] {contextLabel}: Generated controller validation or staged repair failed. {ex.Message}");
+            }
+            // Localize and retarget in one edit so native Undo/Redo preserves the
+            // final avatar-local references, not an intermediate package wiring.
+            if (vfComponent == null)
+                return CreateCriticalPathDiagnostic("VF.Model.VRCFury component");
+
+            var applyResult = TryEditLiveFullControllerWithDiagnostics(vfComponent, serializedVf =>
+                TryApplyFullControllerAssetReferencesWithDiagnostics(serializedVf, component, fxController, menu, parameters));
             if (!applyResult.Success)
                 return applyResult;
 
-            serializedVf.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(vfComponent);
             AssetDatabase.SaveAssets();
             AssetDatabase.Refresh();
             return ASMLiteBuildDiagnosticResult.Pass();
@@ -386,7 +403,9 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] {contextLabel}: ASM-Lite component was null while capturing live FullController references.");
             }
 
-            var vfComponent = FindLiveVrcFuryComponent(component.gameObject);
+            var vfComponent = FindLiveVrcFuryComponent(component.gameObject, out bool ambiguous);
+            if (ambiguous)
+                return AmbiguousFullController();
             if (vfComponent == null)
             {
                 return ASMLiteBuildDiagnosticResult.Fail(
@@ -398,9 +417,9 @@ namespace ASMLite.Editor
 
             var serializedVf = new SerializedObject(vfComponent);
             serializedVf.Update();
-            var probeResult = ASMLiteDriftProbe.ValidateCriticalFullControllerWritePaths(serializedVf);
-            if (!probeResult.Success)
-                return probeResult.ToDiagnosticResult();
+            var validation = ValidateSingleEnrollment(serializedVf);
+            if (!validation.Success)
+                return validation;
 
             var controllerProperty = serializedVf.FindProperty(ASMLiteDriftProbe.ControllerObjectRefPath);
             var menuProperty = serializedVf.FindProperty(ASMLiteDriftProbe.MenuObjectRefPath);
@@ -409,7 +428,12 @@ namespace ASMLite.Editor
                 ASMLiteDriftProbe.ParametersObjectRefPath,
                 ASMLiteDriftProbe.ParameterObjectRefPath,
                 ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
-            if (controllerProperty == null || menuProperty == null || parametersProperty == null)
+            int parametersArraySize = serializedVf.FindProperty(ASMLiteDriftProbe.ParametersArrayPath).arraySize;
+            int controllersArraySize = serializedVf.FindProperty(ASMLiteDriftProbe.ControllersArrayPath).arraySize;
+            int menusArraySize = serializedVf.FindProperty(ASMLiteDriftProbe.MenuArrayPath).arraySize;
+            if ((controllerProperty == null && controllersArraySize != 0)
+                || (menuProperty == null && menusArraySize != 0)
+                || (parametersProperty == null && parametersArraySize != 0))
             {
                 return ASMLiteBuildDiagnosticResult.Fail(
                     code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
@@ -418,100 +442,147 @@ namespace ASMLite.Editor
                     message: $"[ASM-Lite] {contextLabel}: Critical FullController reference paths were missing while capturing live references.");
             }
 
+            string MirrorPath(string path) => AssetDatabase.GetAssetPath(serializedVf.FindProperty(path).objectReferenceValue) ?? string.Empty;
+            string controllerMirror = MirrorPath(ASMLiteDriftProbe.ControllerMirrorPath);
+            string menuMirror = MirrorPath(ASMLiteDriftProbe.MenuMirrorPath);
+            string parametersMirror = MirrorPath(ASMLiteDriftProbe.ParametersMirrorPath);
             snapshot = new ASMLiteFullControllerReferenceSnapshot(
-                AssetDatabase.GetAssetPath(controllerProperty.objectReferenceValue) ?? string.Empty,
-                AssetDatabase.GetAssetPath(menuProperty.objectReferenceValue) ?? string.Empty,
-                AssetDatabase.GetAssetPath(parametersProperty.objectReferenceValue) ?? string.Empty);
+                controllerProperty == null ? controllerMirror : AssetDatabase.GetAssetPath(controllerProperty.objectReferenceValue),
+                menuProperty == null ? menuMirror : AssetDatabase.GetAssetPath(menuProperty.objectReferenceValue),
+                parametersProperty == null ? parametersMirror : AssetDatabase.GetAssetPath(parametersProperty.objectReferenceValue),
+                controllerMirror, menuMirror, parametersMirror, parametersArraySize, controllersArraySize, menusArraySize, vfComponent);
             return ASMLiteBuildDiagnosticResult.Pass();
+        }
+
+        internal static ASMLiteBuildDiagnosticResult TryRestoreLiveFullControllerReferenceSnapshot(
+            ASMLiteComponent component,
+            ASMLiteFullControllerReferenceSnapshot snapshot,
+            string contextLabel)
+        {
+            // The replacement graph may already be deleted. Its now-null references
+            // cannot identify the owner; use only the instance we captured or localized.
+            var vfComponent = snapshot.Target;
+            if (!ReferenceEquals(vfComponent, null) && vfComponent == null)
+                Localized.TryGetValue(vfComponent, out vfComponent);
+            if (component == null || vfComponent == null || vfComponent.gameObject != component.gameObject)
+                return CreateCriticalPathDiagnostic("VF.Model.VRCFury component");
+
+            string[] paths = { snapshot.ControllerAssetPath, snapshot.MenuAssetPath, snapshot.ParametersAssetPath,
+                ASMLiteDriftProbe.ControllerMirrorPath, ASMLiteDriftProbe.MenuMirrorPath, ASMLiteDriftProbe.ParametersMirrorPath };
+            string[] guids = { snapshot.ControllerAssetGuid, snapshot.MenuAssetGuid, snapshot.ParametersAssetGuid,
+                snapshot.ControllerMirrorGuid, snapshot.MenuMirrorGuid, snapshot.ParametersMirrorGuid };
+            var references = new UnityEngine.Object[paths.Length];
+            for (int i = 0; i < paths.Length; i++)
+            {
+                if (string.IsNullOrEmpty(guids[i]))
+                    continue;
+                references[i] = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(AssetDatabase.GUIDToAssetPath(guids[i]));
+                if (references[i] == null)
+                    return ASMLiteBuildDiagnosticResult.Fail(
+                        ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed, paths[i],
+                        "Restore the captured asset identity before retrying reference rollback.",
+                        $"[ASM-Lite] {contextLabel}: A captured FullController asset could not be restored.");
+            }
+
+            var result = TryEditLiveFullControllerWithDiagnostics(vfComponent, serializedVf =>
+            {
+                var validation = ValidateSingleEnrollment(serializedVf);
+                if (!validation.Success)
+                    return validation;
+                if (!EnsureArraySizeStrict(serializedVf, ASMLiteDriftProbe.ControllersArrayPath, snapshot.ControllersArraySize)
+                    || !EnsureArraySizeStrict(serializedVf, ASMLiteDriftProbe.MenuArrayPath, snapshot.MenusArraySize)
+                    || !EnsureArraySizeStrict(serializedVf, ASMLiteDriftProbe.ParametersArrayPath, snapshot.ParametersArraySize)
+                    || (snapshot.ControllersArraySize != 0 && !SetObjectReferenceStrict(serializedVf, ASMLiteDriftProbe.ControllerObjectRefPath, references[0]))
+                    || (snapshot.MenusArraySize != 0 && !SetObjectReferenceStrict(serializedVf, ASMLiteDriftProbe.MenuObjectRefPath, references[1]))
+                    || (snapshot.ParametersArraySize != 0 && !SetAnyObjectReferenceStrict(serializedVf,
+                        new[] { ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                            ASMLiteDriftProbe.ParameterLegacyObjectRefPath }, references[2]))
+                    || !SetObjectReferenceStrict(serializedVf, ASMLiteDriftProbe.ControllerMirrorPath, references[3])
+                    || !SetObjectReferenceStrict(serializedVf, ASMLiteDriftProbe.MenuMirrorPath, references[4])
+                    || !SetObjectReferenceStrict(serializedVf, ASMLiteDriftProbe.ParametersMirrorPath, references[5]))
+                    return CreateCriticalPathDiagnostic(ASMLiteDriftProbe.ParameterFallbackGroupKey);
+                return ASMLiteBuildDiagnosticResult.Pass();
+            });
+            if (result.Success)
+            {
+                AssetDatabase.SaveAssets();
+                AssetDatabase.Refresh();
+            }
+            return result;
         }
 
         internal static void ConfigurePrefabRoot(GameObject root, ASMLiteComponent component)
         {
             if (root == null)
                 return;
+ 
+            var result = TryConfigurePrefabRoot(root, component);
+            if (!result.Success)
+                Debug.LogWarning(result.ToLogString());
+        }
+
+        private static ASMLiteBuildDiagnosticResult TryConfigurePrefabRoot(GameObject root, ASMLiteComponent component)
+        {
+            var vfComponent = FindLiveVrcFuryComponent(root, out bool ambiguous);
+            if (ambiguous)
+                return AmbiguousFullController();
 
             var vfType = FindTypeByFullName("VF.Model.VRCFury");
             var fullControllerType = FindTypeByFullName("VF.Model.Feature.FullController");
-
             if (vfType == null || fullControllerType == null)
-            {
-                Debug.LogWarning("[ASM-Lite] VRCFury FullController types were not found. Prefab created without deterministic FullController wiring.");
-                return;
-            }
+                return CreateCriticalPathDiagnostic("VF.Model.Feature.FullController");
 
-            var vfComponent = root.GetComponent(vfType) as MonoBehaviour;
-            if (vfComponent == null)
-                vfComponent = root.AddComponent(vfType) as MonoBehaviour;
-
-            if (vfComponent == null)
-            {
-                Debug.LogError("[ASM-Lite] Failed to create VRCFury component for ASM-Lite prefab wiring.");
-                return;
-            }
-
-            if (!ASMLiteBuilder.TryRepairPackageGeneratedFxControllerIfCorrupt("Configure FullController Wiring"))
-            {
-                Debug.LogWarning("[ASM-Lite] Generated FX controller could not be repaired while configuring FullController wiring. Prefab wiring was skipped.");
-                return;
-            }
-
-            var fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.FXController);
-            var menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.Menu);
-            var parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ExprParams);
-
+            string directory = ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            var fxController = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.InGeneratedDirectory(directory, ASMLiteAssetPaths.FXController));
+            var menu = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.InGeneratedDirectory(directory, ASMLiteAssetPaths.Menu));
+            var parameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.InGeneratedDirectory(directory, ASMLiteAssetPaths.ExprParams));
             if (fxController == null || menu == null || parameters == null)
+                return ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                    directory, "Regenerate ASM-Lite assets before configuring FullController wiring.",
+                    "[ASM-Lite] Generated ASM-Lite assets were missing while wiring FullController.");
+
+            bool added = vfComponent == null;
+            if (added)
+                vfComponent = root.AddComponent(vfType) as MonoBehaviour;
+            if (vfComponent == null)
+                return CreateCriticalPathDiagnostic("VF.Model.VRCFury component");
+
+            var result = TryEditLiveFullControllerWithDiagnostics(vfComponent, serialized =>
             {
-                Debug.LogWarning("[ASM-Lite] Generated ASM-Lite assets were missing while wiring FullController. Rebuild ASM-Lite assets, then recreate the prefab.");
-            }
+                if (added)
+                {
+                    var content = serialized.FindProperty("content");
+                    if (content?.propertyType != SerializedPropertyType.ManagedReference)
+                        return CreateCriticalPathDiagnostic("content");
+                    content.managedReferenceValue = Activator.CreateInstance(fullControllerType, true);
+                }
 
-            var so = new SerializedObject(vfComponent);
-            so.Update();
-
-            var content = so.FindProperty("content");
-            if (content == null)
-            {
-                Debug.LogError("[ASM-Lite] VRCFury component did not expose expected 'content' field. FullController wiring was not applied.");
-                return;
-            }
-
-            if (content.managedReferenceValue == null || content.managedReferenceValue.GetType() != fullControllerType)
-                content.managedReferenceValue = Activator.CreateInstance(fullControllerType, true);
-
-            var wiringResult = TryApplyFullControllerAssetReferencesWithDiagnostics(so, component, fxController, menu, parameters);
-            bool ok = wiringResult.Success;
-
-            if (ok)
-            {
-                so.ApplyModifiedPropertiesWithoutUndo();
-                EditorUtility.SetDirty(vfComponent);
-            }
-
-#if ASM_LITE_VERBOSE
-            if (ok)
-                Debug.Log("[ASM-Lite] Applied deterministic VRCFury FullController wiring to ASM-Lite prefab root.");
-#endif
-            if (!ok)
-                Debug.LogWarning(wiringResult.ToLogString());
+                return TryApplyFullControllerAssetReferencesWithDiagnostics(serialized, component, fxController, menu, parameters);
+            });
+            if (added && !result.Success)
+                UnityEngine.Object.DestroyImmediate(vfComponent);
+            return result;
         }
 
-        internal static bool TryApplyFullControllerAssetReferences(
-            SerializedObject serializedVfComponent,
-            ASMLiteComponent component,
-            UnityEngine.Object fxController,
-            UnityEngine.Object menu,
-            UnityEngine.Object parameters)
+
+        private static ASMLiteBuildDiagnosticResult ValidateSingleEnrollment(SerializedObject serialized)
         {
-            var result = TryApplyFullControllerAssetReferencesWithDiagnostics(
-                serializedVfComponent,
-                component,
-                fxController,
-                menu,
-                parameters);
+            var probe = ASMLiteDriftProbe.ValidateCriticalFullControllerWritePaths(serialized);
+            if (!probe.Success)
+                return probe.ToDiagnosticResult();
 
-            if (!result.Success)
-                Debug.LogError(result.ToLogString());
-
-            return result.Success;
+            foreach (string path in new[] { ASMLiteDriftProbe.ControllersArrayPath,
+                ASMLiteDriftProbe.MenuArrayPath, ASMLiteDriftProbe.ParametersArrayPath })
+            {
+                var array = serialized.FindProperty(path);
+                if (!array.isArray)
+                    return CreateCriticalPathDiagnostic(path);
+                if (array.arraySize > 1)
+                    return ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                        path, "Move additional registrations to a separate FullController before retrying.",
+                        $"[ASM-Lite] Refusing to overwrite multiple FullController registrations at {path}.");
+            }
+            return ASMLiteBuildDiagnosticResult.Pass();
         }
 
         internal static ASMLiteBuildDiagnosticResult TryApplyFullControllerAssetReferencesWithDiagnostics(
@@ -521,9 +592,19 @@ namespace ASMLite.Editor
             UnityEngine.Object menu,
             UnityEngine.Object parameters)
         {
-            var probeResult = ASMLiteDriftProbe.ValidateCriticalFullControllerWritePaths(serializedVfComponent);
-            if (!probeResult.Success)
-                return probeResult.ToDiagnosticResult();
+            if (serializedVfComponent != null
+                && PrefabUtility.IsPartOfPrefabInstance(serializedVfComponent.targetObject)
+                && PrefabUtility.GetCorrespondingObjectFromSource(serializedVfComponent.targetObject) != null)
+            {
+                return ASMLiteBuildDiagnosticResult.Fail(
+                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                    contextPath: "VF.Model.VRCFury prefab instance",
+                    remediation: "Use ASM-Lite's live wiring path to create instance-owned feature data; do not write VRCFury prefab feature overrides.");
+            }
+
+            var validation = ValidateSingleEnrollment(serializedVfComponent);
+            if (!validation.Success)
+                return validation;
 
             if (!EnsureArraySizeStrict(serializedVfComponent, ASMLiteDriftProbe.ControllersArrayPath, 1))
                 return CreateCriticalPathDiagnostic(ASMLiteDriftProbe.ControllersArrayPath);
@@ -624,7 +705,7 @@ namespace ASMLite.Editor
             return ASMLiteFullControllerInstallPathHelper.TryApplyMenuPrefixWithDiagnostics(serializedVfComponent, component);
         }
 
-        private static Type FindTypeByFullName(string fullName)
+        internal static Type FindTypeByFullName(string fullName)
         {
             if (string.IsNullOrEmpty(fullName))
                 return null;
@@ -661,21 +742,182 @@ namespace ASMLite.Editor
             return nonTestMatch ?? firstMatch;
         }
 
-        private static MonoBehaviour FindLiveVrcFuryComponent(GameObject root)
+        private static ASMLiteBuildDiagnosticResult TryEditLiveFullControllerWithDiagnostics(
+            MonoBehaviour vfComponent,
+            Func<SerializedObject, ASMLiteBuildDiagnosticResult> edit)
         {
+            // VRCFury reverts inherited feature overrides before cloning an avatar.
+            // Replace only this component with an instance-owned serialized copy;
+            // keep the ASM-Lite/ancestor prefab connections and source assets intact.
+            bool inherited = PrefabUtility.IsPartOfPrefabInstance(vfComponent)
+                && PrefabUtility.GetCorrespondingObjectFromSource(vfComponent) != null;
+            int undoGroup = -1;
+            try
+            {
+                var writable = vfComponent;
+                if (inherited)
+                {
+                    Undo.IncrementCurrentGroup();
+                    undoGroup = Undo.GetCurrentGroup();
+                    Undo.SetCurrentGroupName("Localize ASM-Lite VRCFury Wiring");
+                    writable = Undo.AddComponent(vfComponent.gameObject, vfComponent.GetType()) as MonoBehaviour;
+                    EditorUtility.CopySerialized(vfComponent, writable);
+                }
+
+                using var serializedVf = new SerializedObject(writable);
+                serializedVf.Update();
+                var result = HasLegacyFeatures(serializedVf)
+                    ? ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                        "VF.Model.VRCFury legacy features", "Move legacy features to a separate VRCFury component before retrying.",
+                        "[ASM-Lite] Refusing to rewrite a FullController that also carries legacy VRCFury features.")
+                    : edit(serializedVf);
+                if (!result.Success)
+                {
+                    if (undoGroup >= 0)
+                        Undo.RevertAllDownToGroup(undoGroup);
+                    return result;
+                }
+
+                serializedVf.ApplyModifiedPropertiesWithoutUndo();
+                EditorUtility.SetDirty(writable);
+                if (inherited)
+                {
+                    Undo.DestroyObjectImmediate(vfComponent);
+                    Undo.CollapseUndoOperations(undoGroup);
+                    Undo.IncrementCurrentGroup();
+                    Localized.Remove(vfComponent);
+                    Localized.Add(vfComponent, writable);
+                    LiveComponentLocalized?.Invoke(vfComponent, writable);
+                }
+                return result;
+            }
+            catch (Exception ex)
+            {
+                if (undoGroup >= 0)
+                    Undo.RevertAllDownToGroup(undoGroup);
+                return ASMLiteBuildDiagnosticResult.Fail(
+                    code: ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                    contextPath: "VF.Model.VRCFury instance-owned wiring",
+                    remediation: "Keep the original prefab feature data intact and retry after fixing the wiring error.",
+                    message: $"[ASM-Lite] Could not prepare instance-owned FullController wiring: {ex.Message}");
+            }
+        }
+
+        internal static MonoBehaviour FindLiveVrcFuryComponent(GameObject root)
+            => FindLiveVrcFuryComponent(root, out _);
+
+        private static MonoBehaviour FindLiveVrcFuryComponent(GameObject root, out bool ambiguous, string targetDirectory = null)
+        {
+            ambiguous = false;
             if (root == null)
                 return null;
 
-            var behaviors = root.GetComponents<MonoBehaviour>();
-            for (int i = 0; i < behaviors.Length; i++)
+            MonoBehaviour selected = null;
+            string ownerDirectory = null;
+
+            bool OwnsController(SerializedProperty property)
             {
-                var behavior = behaviors[i];
-                var type = behavior != null ? behavior.GetType() : null;
-                if (type != null && string.Equals(type.FullName, "VF.Model.VRCFury", StringComparison.Ordinal))
-                    return behavior;
+                string path = ReadAssetReferencePath(property);
+                if (path == ASMLiteAssetPaths.FXController)
+                    return true;
+                if (!ASMLiteGeneratedOwnershipPolicy.PathStartsWith(path, ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot)
+                    || Path.GetFileName(path) != Path.GetFileName(ASMLiteAssetPaths.FXController))
+                    return false;
+
+                if (ownerDirectory == null)
+                {
+                    var avatar = root.GetComponentInParent<VRCAvatarDescriptor>(true);
+                    ownerDirectory = avatar == null ? string.Empty : Path.GetDirectoryName(
+                        ASMLiteGeneratedAssetMirrorService.ResolveAvatarWorkingDirectory(avatar)).Replace('\\', '/');
+                }
+                string directory = Path.GetDirectoryName(path).Replace('\\', '/');
+                string folder = Path.GetFileName(directory);
+                return ownerDirectory.Length != 0
+                    && Path.GetDirectoryName(directory).Replace('\\', '/') == ownerDirectory
+                    && (folder == "WorkingAssets" || folder == "GeneratedAssets"
+                        // During promotion the old registration points to the retained graph by GUID.
+                        || System.Text.RegularExpressions.Regex.IsMatch(folder, @"^GeneratedAssets__(backup|legacy)__[0-9a-f]{8}$"));
             }
 
-            return null;
+            foreach (var behavior in root.GetComponents<MonoBehaviour>())
+            {
+                if (!IsVrcFuryComponent(behavior))
+                    continue;
+
+                using var serialized = new SerializedObject(behavior);
+                var controllers = serialized.FindProperty(ASMLiteDriftProbe.ControllersArrayPath);
+                if (GetFullControllerContent(serialized) == null
+                    && !(controllers?.isArray == true
+                        && serialized.FindProperty(ASMLiteDriftProbe.MenuArrayPath)?.isArray == true
+                        && serialized.FindProperty(ASMLiteDriftProbe.ParametersArrayPath)?.isArray == true))
+                    continue;
+
+                bool owned = OwnsController(serialized.FindProperty(ASMLiteDriftProbe.ControllerMirrorPath));
+                if (controllers?.isArray == true)
+                {
+                    for (int i = 0; !owned && i < controllers.arraySize; i++)
+                        owned = OwnsController(controllers.GetArrayElementAtIndex(i).FindPropertyRelative("controller.objRef"));
+                }
+                if (!owned && targetDirectory != null)
+                {
+                    // Retargeting may be repeated against an explicit destination. A lone
+                    // reference to its controller does not identify its enrollment.
+                    bool Targets(string path, string template)
+                        => ReadAssetReferencePath(serialized.FindProperty(path))
+                            == ASMLiteAssetPaths.InGeneratedDirectory(targetDirectory, template);
+
+                    owned = Targets(ASMLiteDriftProbe.ControllerObjectRefPath, ASMLiteAssetPaths.FXController)
+                        && Targets(ASMLiteDriftProbe.MenuObjectRefPath, ASMLiteAssetPaths.Menu)
+                        && (Targets(ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteAssetPaths.ExprParams)
+                            || Targets(ASMLiteDriftProbe.ParameterObjectRefPath, ASMLiteAssetPaths.ExprParams)
+                            || Targets(ASMLiteDriftProbe.ParameterLegacyObjectRefPath, ASMLiteAssetPaths.ExprParams));
+                }
+                if (!owned)
+                {
+                    var original = PrefabUtility.GetCorrespondingObjectFromOriginalSource(behavior);
+                    if (original == null || AssetDatabase.GetAssetPath(original) != ASMLiteAssetPaths.Prefab
+                        || GetFullControllerContent(serialized) == null)
+                        continue;
+                }
+
+                if (selected != null)
+                {
+                    ambiguous = true;
+                    return null;
+                }
+                selected = behavior;
+            }
+
+            return selected;
+        }
+
+        private static ASMLiteBuildDiagnosticResult AmbiguousFullController()
+            => ASMLiteBuildDiagnosticResult.Fail(ASMLiteDiagnosticCodes.Build.FullControllerWiringFailed,
+                "VF.Model.VRCFury component", "Keep one ASM-Lite FullController registration before retrying.",
+                "[ASM-Lite] Multiple ASM-Lite FullControllers were found on the same object; no wiring was changed.");
+
+        internal static bool IsVrcFuryComponent(MonoBehaviour behavior)
+            => behavior != null && behavior.GetType().FullName == "VF.Model.VRCFury";
+
+        internal static SerializedProperty GetFullControllerContent(SerializedObject serialized)
+        {
+            var content = serialized.FindProperty("content");
+            return content?.propertyType == SerializedPropertyType.ManagedReference
+                && content.managedReferenceValue?.GetType().FullName == "VF.Model.Feature.FullController"
+                ? content : null;
+        }
+
+        internal static bool HasLegacyFeatures(SerializedObject serialized)
+            => HasEntries(serialized.FindProperty("config.features")) || HasEntries(serialized.FindProperty("features"));
+
+        private static bool HasEntries(SerializedProperty property)
+            => property != null && (!property.isArray || property.arraySize != 0);
+
+        internal static string ReadAssetReferencePath(SerializedProperty property)
+        {
+            var asset = property?.propertyType == SerializedPropertyType.ObjectReference
+                ? property.objectReferenceValue : null;
+            return asset != null && AssetDatabase.IsMainAsset(asset) ? AssetDatabase.GetAssetPath(asset) : string.Empty;
         }
 
         private static SerializedProperty FindWritableObjectReferenceProperty(SerializedObject serializedObject, params string[] candidatePaths)

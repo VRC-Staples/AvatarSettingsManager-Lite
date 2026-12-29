@@ -63,7 +63,7 @@ class RequiredCheckStatusesTests(unittest.TestCase):
     def test_validate_config_only_accepts_release_required_checks(self):
         proc = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(CHECKER),
                 "--required-checks",
                 str(REQUIRED_CHECKS),

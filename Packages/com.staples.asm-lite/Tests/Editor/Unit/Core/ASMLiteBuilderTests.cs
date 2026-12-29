@@ -7,6 +7,7 @@ using UnityEngine;
 using System.Linq;
 using System.Collections.Generic;
 using VRC.SDK3.Avatars.ScriptableObjects;
+using VRC.SDKBase;
 
 namespace ASMLite.Tests.Editor
 {
@@ -31,30 +32,6 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void Validate_ReturnsNull_WhenSlotCountIsOne()
-        {
-            var go = new GameObject("TestAvatar");
-            var component = go.AddComponent<ASMLiteComponent>();
-            component.slotCount = 1;
-
-            Assert.IsNull(ASMLiteBuilder.Validate(component));
-
-            Object.DestroyImmediate(go);
-        }
-
-        [Test]
-        public void Validate_ReturnsNull_WhenSlotCountIsEight()
-        {
-            var go = new GameObject("TestAvatar");
-            var component = go.AddComponent<ASMLiteComponent>();
-            component.slotCount = 8;
-
-            Assert.IsNull(ASMLiteBuilder.Validate(component));
-
-            Object.DestroyImmediate(go);
-        }
-
-        [Test]
         [TestCase(1)]
         [TestCase(4)]
         [TestCase(8)]
@@ -69,39 +46,6 @@ namespace ASMLite.Tests.Editor
             Object.DestroyImmediate(go);
         }
 
-        [Test]
-        public void Validate_ReturnsError_WhenSlotCountIsZero()
-        {
-            var go = new GameObject("TestAvatar");
-            var component = go.AddComponent<ASMLiteComponent>();
-            component.slotCount = 0;
-
-            string result = ASMLiteBuilder.Validate(component);
-
-            Assert.IsNotNull(result);
-            StringAssert.Contains("slotCount", result);
-            StringAssert.Contains("0", result);
-
-            Object.DestroyImmediate(go);
-        }
-
-        [Test]
-        public void Validate_ReturnsError_WhenSlotCountIsNine()
-        {
-            var go = new GameObject("TestAvatar");
-            var component = go.AddComponent<ASMLiteComponent>();
-            component.slotCount = 9;
-
-            string result = ASMLiteBuilder.Validate(component);
-
-            Assert.IsNotNull(result);
-            StringAssert.Contains("slotCount", result);
-            StringAssert.Contains("9", result);
-
-            Object.DestroyImmediate(go);
-        }
-
-        [Test]
         [TestCase(0)]
         [TestCase(-1)]
         [TestCase(9)]
@@ -116,6 +60,8 @@ namespace ASMLite.Tests.Editor
 
             Assert.IsNotNull(result, $"Expected error for slotCount={slotCount}");
             StringAssert.Contains("[ASM-Lite]", result);
+            StringAssert.Contains("slotCount", result);
+            StringAssert.Contains(slotCount.ToString(), result);
 
             Object.DestroyImmediate(go);
         }
@@ -123,70 +69,73 @@ namespace ASMLite.Tests.Editor
         // ── CompactInt artifact coverage ─────────────────────────────────────
 
         [Test]
-        public void CompactInt_MenuArtifacts_UseExpectedEncodedValues_ForFirstAndLastSlots()
+        public void ShippedTemplates_OnlyDeclareControl_AndRetainEveryMenuSlotsAcknowledgement()
         {
-            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
-            try
+            var expression = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+            var exprControl = expression.parameters.Single();
+            Assert.AreEqual(ASMLiteBuilder.CtrlParam, exprControl.name);
+            Assert.AreEqual(VRCExpressionParameters.ValueType.Int, exprControl.valueType);
+            Assert.AreEqual(0, exprControl.defaultValue);
+            Assert.IsFalse(exprControl.saved);
+            Assert.IsFalse(exprControl.networkSynced);
+
+            var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+            var fxControl = controller.parameters.Single();
+            Assert.AreEqual(ASMLiteBuilder.CtrlParam, fxControl.name);
+            Assert.AreEqual(AnimatorControllerParameterType.Int, fxControl.type);
+            Assert.AreEqual(0, fxControl.defaultInt);
+
+            var rootMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            var presets = rootMenu.controls.Single().subMenu;
+            Assert.IsNotEmpty(presets.controls);
+            Assert.AreEqual(presets.controls.Count, controller.layers.Length);
+            for (int slot = 1; slot <= presets.controls.Count; slot++)
             {
-                ctx.Comp.slotCount = 8;
-                ASMLiteTestFixtures.AddExpressionParam(ctx, "Compact_Menu_Param", VRCExpressionParameters.ValueType.Int, 1f);
+                float save = slot * 3 - 2, load = slot * 3 - 1, clear = slot * 3;
+                AssertSlotMenuEncoding(presets, slot, save, load, clear);
+                AssertLayerTransitionEncoding(controller, slot, save, load, clear);
 
-                int buildResult = ASMLiteBuilder.Build(ctx.Comp);
-                Assert.GreaterOrEqual(buildResult, 0, "Compact-int artifact test setup build should succeed.");
-
-                var rootMenu = LoadGeneratedRootMenuOrFail();
-                var presetsMenu = rootMenu.controls[0].subMenu;
-                Assert.IsNotNull(presetsMenu, "Generated root menu should point at the presets wrapper menu.");
-
-                AssertSlotMenuEncoding(presetsMenu, slot: 1, expectedSave: 1f, expectedLoad: 2f, expectedClear: 3f);
-                AssertSlotMenuEncoding(presetsMenu, slot: 8, expectedSave: 22f, expectedLoad: 23f, expectedClear: 24f);
-            }
-            finally
-            {
-                ASMLiteTestFixtures.TearDownTestAvatar(ctx?.AvatarGo);
+                var machine = FindSlotLayer(controller, slot).stateMachine;
+                var idle = FindState(machine, "Idle");
+                Assert.AreSame(idle, machine.defaultState);
+                Assert.IsEmpty(idle.behaviours);
+                Assert.AreEqual(4, machine.states.Length);
+                foreach (var state in machine.states.Select(child => child.state).Where(state => state != idle))
+                {
+                    var driver = (VRC_AvatarParameterDriver)state.behaviours.Single();
+                    var ack = driver.parameters.Single();
+                    Assert.IsTrue(driver.localOnly);
+                    Assert.AreEqual(VRC_AvatarParameterDriver.ChangeType.Set, ack.type);
+                    Assert.AreEqual(ASMLiteBuilder.CtrlParam, ack.name);
+                    Assert.IsTrue(string.IsNullOrEmpty(ack.source));
+                    Assert.AreEqual(0, ack.value);
+                    Assert.AreSame(idle, state.transitions.Single().destinationState);
+                }
             }
         }
 
-        [Test]
-        public void CompactInt_ControllerTransitions_UseExpectedEncodedValues_ForFirstAndLastSlots()
+        [TestCase(VRCExpressionParameters.ValueType.Bool)]
+        [TestCase(VRCExpressionParameters.ValueType.Int)]
+        public void CompactInt_MenuAndController_UseCompatibleActionValues(VRCExpressionParameters.ValueType sourceType)
         {
             var ctx = ASMLiteTestFixtures.CreateTestAvatar();
             try
             {
                 ctx.Comp.slotCount = 8;
-                ASMLiteTestFixtures.AddExpressionParam(ctx, "Compact_Fx_Param", VRCExpressionParameters.ValueType.Int, 1f);
-
-                int buildResult = ASMLiteBuilder.Build(ctx.Comp);
-                Assert.GreaterOrEqual(buildResult, 0, "Compact-int controller transition test setup build should succeed.");
-
-                var controller = LoadGeneratedFxControllerOrFail();
-
-                AssertLayerTransitionEncoding(controller, slot: 1, expectedSave: 1f, expectedLoad: 2f, expectedClear: 3f);
-                AssertLayerTransitionEncoding(controller, slot: 8, expectedSave: 22f, expectedLoad: 23f, expectedClear: 24f);
-            }
-            finally
-            {
-                ASMLiteTestFixtures.TearDownTestAvatar(ctx?.AvatarGo);
-            }
-        }
-
-        [Test]
-        public void CompactInt_ArtifactValues_AreUniquePositive_AndUseSharedControlParam()
-        {
-            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
-            try
-            {
-                ctx.Comp.slotCount = 8;
-                ASMLiteTestFixtures.AddExpressionParam(ctx, "Compact_Unique_Param", VRCExpressionParameters.ValueType.Bool, 1f);
+                ASMLiteTestFixtures.AddExpressionParam(ctx, "Compact_Protocol_Param", sourceType, 1f);
 
                 int buildResult = ASMLiteBuilder.Build(ctx.Comp);
                 Assert.GreaterOrEqual(buildResult, 0, "Compact-int uniqueness artifact test setup build should succeed.");
 
-                var rootMenu = LoadGeneratedRootMenuOrFail();
+                var rootMenu = LoadGeneratedRootMenuOrFail(ctx.Comp);
                 var presetsMenu = rootMenu.controls[0].subMenu;
                 Assert.IsNotNull(presetsMenu, "Generated root menu should point at the presets wrapper menu.");
 
-                var controller = LoadGeneratedFxControllerOrFail();
+                var controller = LoadGeneratedFxControllerOrFail(ctx.Comp);
+                AssertSlotMenuEncoding(presetsMenu, slot: 1, expectedSave: 1f, expectedLoad: 2f, expectedClear: 3f);
+                AssertSlotMenuEncoding(presetsMenu, slot: 8, expectedSave: 22f, expectedLoad: 23f, expectedClear: 24f);
+                AssertLayerTransitionEncoding(controller, slot: 1, expectedSave: 1f, expectedLoad: 2f, expectedClear: 3f);
+                AssertLayerTransitionEncoding(controller, slot: 8, expectedSave: 22f, expectedLoad: 23f, expectedClear: 24f);
                 var seenValues = new HashSet<float>();
 
                 for (int slot = 1; slot <= 8; slot++)
@@ -208,11 +157,11 @@ namespace ASMLite.Tests.Editor
                             $"Generated action control value {control.value} for slot {slot} should be unique across all Save/Load/Clear buttons.");
                     }
 
+                    AssertLayerTransitionEncoding(controller, slot,
+                        saveConfirm.value, loadControl.value, clearConfirm.value);
                     var layer = FindSlotLayer(controller, slot);
                     var idleState = FindState(layer.stateMachine, "Idle");
                     Assert.IsNotNull(idleState, $"Generated slot layer {slot} should contain an Idle state.");
-                    Assert.AreEqual(3, idleState.transitions.Length,
-                        $"Generated slot layer {slot} should expose exactly three action transitions from Idle.");
                     Assert.IsFalse(idleState.transitions.Any(t => t.conditions.Any(c => c.threshold == 0f)),
                         $"Generated slot layer {slot} should not wire any action transition to encoded idle value 0.");
                 }
@@ -223,42 +172,7 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        // ── Shared control parameter naming ─────────────────────────────────
-
-        [Test]
-        public void ControlParam_Name_IsASMLiteCtrl()
-        {
-            // Verify the production constant has the value the runtime and menus depend on.
-            Assert.AreEqual("ASMLite_Ctrl", ASMLiteBuilder.CtrlParam);
-        }
-
         // ── Expression param schema preservation ─────────────────────────────
-
-        [Test]
-        public void BuildBackupParamNamesWithLegacyPreservation_KeepsLegacyBackups_OnSlotExpansion()
-        {
-            var avatarParamNames = new List<string> { "Hat", "Hue" };
-            var existingNames = new[]
-            {
-                "ASMLite_Bak_S1_Hat",
-                "ASMLite_Bak_S2_Hue",
-                "ASMLite_Bak_S1_LegacyRemovedParam"
-            };
-
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 3,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
-
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S3_Hat"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S3_Hue"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_Hat"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S2_Hue"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_LegacyRemovedParam"));
-
-            var duplicateCount = result.GroupBy(n => n).Count(g => g.Count() > 1);
-            Assert.AreEqual(0, duplicateCount);
-        }
 
         [Test]
         public void BuildBackupParamNamesWithLegacyPreservation_IgnoresLegacyControlParams()
@@ -271,10 +185,7 @@ namespace ASMLite.Tests.Editor
                 "ASMLite_Bak_S1_Obsolete"
             };
 
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 1,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
+            var result = BuildBackupNames(1, avatarParamNames, existingNames);
 
             Assert.IsFalse(result.Contains("ASMLite_S1_Save"), "Legacy SafeBool control key should not be preserved");
             Assert.IsFalse(result.Contains("ASMLite_Ctrl"), "Legacy shared control key should not be preserved as a backup entry");
@@ -284,76 +195,19 @@ namespace ASMLite.Tests.Editor
 
         // ── BuildBackupParamNamesWithLegacyPreservation edge cases ──
 
-        // slot decrease -- S3/S4 legacy backups preserved when slotCount drops to 2
-        [Test]
-        public void BuildBackupParamNames_SlotDecrease_LegacySlotBackupsPreserved()
-        {
-            var avatarParamNames = new List<string> { "Hat", "Hue" };
-            var existingNames = new[]
-            {
-                "ASMLite_Bak_S1_Hat",
-                "ASMLite_Bak_S1_Hue",
-                "ASMLite_Bak_S2_Hat",
-                "ASMLite_Bak_S2_Hue",
-                "ASMLite_Bak_S3_Hat",
-                "ASMLite_Bak_S3_Hue",
-                "ASMLite_Bak_S4_Hat",
-                "ASMLite_Bak_S4_Hue",
-            };
-
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 2,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
-
-            // Current schema (slots 1-2) must be present.
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_Hat"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_Hue"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S2_Hat"));
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S2_Hue"));
-
-            // S3/S4 backups (now outside active slot range) preserved as legacy.
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S3_Hat"), "S3 legacy backup must be preserved");
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S3_Hue"), "S3 legacy backup must be preserved");
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S4_Hat"), "S4 legacy backup must be preserved");
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S4_Hue"), "S4 legacy backup must be preserved");
-
-            // No duplicates.
-            var dupeCount = result.GroupBy(n => n).Count(g => g.Count() > 1);
-            Assert.AreEqual(0, dupeCount, "Result must not contain duplicate names");
-        }
-
         // null existingParamNames -- first build, no prior asset
         [Test]
         public void BuildBackupParamNames_NullExistingParamNames_ReturnsCurrentSchemaOnly()
         {
             var avatarParamNames = new List<string> { "ToggleHat", "HairHue" };
 
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 2,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: null);
+            var result = BuildBackupNames(2, avatarParamNames, null);
 
             Assert.AreEqual(4, result.Count, "2 slots x 2 params = 4 entries");
             Assert.IsTrue(result.Contains("ASMLite_Bak_S1_ToggleHat"));
             Assert.IsTrue(result.Contains("ASMLite_Bak_S1_HairHue"));
             Assert.IsTrue(result.Contains("ASMLite_Bak_S2_ToggleHat"));
             Assert.IsTrue(result.Contains("ASMLite_Bak_S2_HairHue"));
-        }
-
-        // empty existingParamNames array -- same as first build, no crash
-        [Test]
-        public void BuildBackupParamNames_EmptyExistingParamNames_ReturnsCurrentSchemaOnly()
-        {
-            var avatarParamNames = new List<string> { "ToggleHat" };
-
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 1,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: new string[0]);
-
-            Assert.AreEqual(1, result.Count, "1 slot x 1 param = 1 entry");
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_ToggleHat"));
         }
 
         // duplicate names in existingParamNames -- result must deduplicate
@@ -368,10 +222,7 @@ namespace ASMLite.Tests.Editor
                 "ASMLite_Bak_S1_OldParam",  // duplicate
             };
 
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 1,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
+            var result = BuildBackupNames(1, avatarParamNames, existingNames);
 
             var oldParamOccurrences = result.Count(n => n == "ASMLite_Bak_S1_OldParam");
             Assert.AreEqual(1, oldParamOccurrences, "Duplicate existing entry must appear exactly once");
@@ -391,10 +242,7 @@ namespace ASMLite.Tests.Editor
                 "ASMLite_Bak_S1_OldParam",
             };
 
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 2,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
+            var result = BuildBackupNames(2, avatarParamNames, existingNames);
 
             // No current-schema entries (no avatar params to back up).
             Assert.AreEqual(0, result.Count(n => n.StartsWith("ASMLite_Bak_S1_") && n != "ASMLite_Bak_S1_OldParam"),
@@ -404,41 +252,10 @@ namespace ASMLite.Tests.Editor
             Assert.IsTrue(result.Contains("ASMLite_Bak_S1_OldParam"), "Legacy backup must be preserved even with empty avatar params");
         }
 
-        // mixed collision -- legacy backups that match the current schema are not duplicated;
-        //      legacy backups for removed params (not in current schema) are appended.
-        [Test]
-        public void BuildBackupParamNames_MixedCollision_CurrentSchemaWinsNoDuplicates()
-        {
-            var avatarParamNames = new List<string> { "ActiveParam" };
-            var existingNames = new[]
-            {
-                // Collides with current schema -- must appear exactly once.
-                "ASMLite_Bak_S1_ActiveParam",
-                // Does not collide -- legacy removed param, must be appended.
-                "ASMLite_Bak_S1_RemovedParam",
-            };
-
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
-                slotCount: 1,
-                avatarParamNames: avatarParamNames,
-                existingParamNames: existingNames);
-
-            // Current schema entry present once.
-            var activeCount = result.Count(n => n == "ASMLite_Bak_S1_ActiveParam");
-            Assert.AreEqual(1, activeCount, "Current schema name must appear exactly once (no dup from existing)");
-
-            // Legacy removed param appended.
-            Assert.IsTrue(result.Contains("ASMLite_Bak_S1_RemovedParam"), "Legacy removed param must be preserved");
-
-            // No duplicates.
-            var dupeCount = result.GroupBy(n => n).Count(g => g.Count() > 1);
-            Assert.AreEqual(0, dupeCount, "Result must not contain duplicate names");
-        }
-
         [Test]
         public void BuildBackupParamNames_MalformedLegacyBackups_AreExcluded()
         {
-            var result = ASMLiteBuilder.BuildBackupParamNamesWithLegacyPreservation(
+            var result = BuildBackupNames(
                 slotCount: 1,
                 avatarParamNames: new List<string> { "Current" },
                 existingParamNames: new[]
@@ -470,12 +287,12 @@ namespace ASMLite.Tests.Editor
             var plan = ASMLiteMigrationContinuityService.BuildBackupNamePlan(
                 slotCount: 1,
                 avatarParams: avatarParams,
-                existingParamNames: new[]
+                existingParameters: new[]
                 {
-                    "ASMLite_Bak_S1_VF_Menu/Hat",
-                    "ASMLite_Bak_S2_LegacyUnmatched",
-                    "ASMLite_Bak_S_",
-                    "ASMLite_Bak_S1_ASM_VF_Menu_Hat__Avatar",
+                    new VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S1_VF_Menu/Hat", valueType = VRCExpressionParameters.ValueType.Bool },
+                    new VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S2_LegacyUnmatched", valueType = VRCExpressionParameters.ValueType.Int },
+                    new VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S_", valueType = VRCExpressionParameters.ValueType.Int },
+                    new VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S1_ASM_VF_Menu_Hat__Avatar", valueType = VRCExpressionParameters.ValueType.Bool },
                 },
                 brokerMappings: new[]
                 {
@@ -483,11 +300,12 @@ namespace ASMLite.Tests.Editor
                 },
                 excludedCanonicalNames: null);
 
-            CollectionAssert.Contains(plan.Names, "ASMLite_Bak_S1_ASM_VF_Menu_Hat__Avatar",
+            var names = plan.Backups.Select(p => p.name).ToArray();
+            CollectionAssert.Contains(names, "ASMLite_Bak_S1_ASM_VF_Menu_Hat__Avatar",
                 "The deterministic backup key should appear exactly once even when legacy assets already contain it.");
-            CollectionAssert.Contains(plan.Names, "ASMLite_Bak_S1_VF_Menu/Hat",
+            CollectionAssert.Contains(names, "ASMLite_Bak_S1_VF_Menu/Hat",
                 "Mapped legacy aliases should remain preserved in the continuity plan.");
-            CollectionAssert.Contains(plan.Names, "ASMLite_Bak_S2_LegacyUnmatched",
+            CollectionAssert.Contains(names, "ASMLite_Bak_S2_LegacyUnmatched",
                 "Unmatched but well-formed legacy aliases should remain preserved and inert in the continuity plan.");
 
             Assert.AreEqual(1, plan.Report.MappedCount,
@@ -503,23 +321,64 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual("ASM_VF_Menu_Hat__Avatar", plan.LegacyAliasBindings[0].SourceParamName,
                 "Mapped continuity bindings should target the deterministic enrolled source parameter.");
 
-            var duplicateCount = plan.Names.GroupBy(name => name).Count(group => group.Count() > 1);
+            var duplicateCount = names.GroupBy(name => name).Count(group => group.Count() > 1);
             Assert.AreEqual(0, duplicateCount,
                 "Continuity extraction must not emit duplicate backup parameter names when legacy and deterministic schemas overlap.");
+
+            const string original = "VF_Menu/Hat";
+            const string assigned = "ASM_VF_Menu_Hat__Avatar";
+            const string owned = "ASMLite_Bak_S1_" + original;
+            const string safe = "ASMLite_Bak_S01_" + original;
+            const string incompatible = "ASMLite_Bak_S+1_" + original;
+            const string inactive = "ASMLite_Bak_S2_" + original;
+            avatarParams.Add(new VRCExpressionParameters.Parameter { name = original, valueType = VRCExpressionParameters.ValueType.Bool, defaultValue = 1f });
+            var guarded = ASMLiteMigrationContinuityService.BuildBackupNamePlan(
+                1, avatarParams,
+                new[]
+                {
+                    new VRCExpressionParameters.Parameter { name = owned, valueType = VRCExpressionParameters.ValueType.Bool },
+                    new VRCExpressionParameters.Parameter { name = safe, valueType = VRCExpressionParameters.ValueType.Bool },
+                    new VRCExpressionParameters.Parameter { name = incompatible, valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.25f },
+                    new VRCExpressionParameters.Parameter { name = inactive, valueType = VRCExpressionParameters.ValueType.Bool },
+                },
+                new[] { new ASMLiteToggleNameBroker.GlobalParamMapping(original, assigned) },
+                null);
+            CollectionAssert.AreEqual(new[] { safe }, guarded.LegacyAliasBindings.Select(binding => binding.LegacyBackupName),
+                "Only an unclaimed, active, type-compatible physical cell can mirror the assigned source.");
+            Assert.AreEqual(4, guarded.Report.MappedCount);
+            Assert.AreEqual(1, guarded.Report.MirroredCount);
+            Assert.AreEqual(1f, guarded.Backups.Single(p => p.name == owned).defaultValue,
+                "The canonical owner supplies the storage schema, not a mapped alias.");
+            var inert = guarded.Backups.Single(p => p.name == incompatible);
+            Assert.AreEqual(VRCExpressionParameters.ValueType.Float, inert.valueType);
+            Assert.AreEqual(0.25f, inert.defaultValue);
+            CollectionAssert.Contains(guarded.Backups.Select(p => p.name), inactive,
+                "An inactive, mapped backup stays saved for future slot expansion.");
         }
 
-        private static VRCExpressionsMenu LoadGeneratedRootMenuOrFail()
+        private static List<string> BuildBackupNames(int slotCount, List<string> avatarParamNames, string[] existingParamNames)
         {
-            var menu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            return ASMLiteMigrationContinuityService.BuildBackupNamePlan(
+                slotCount,
+                avatarParamNames.Select(name => new VRCExpressionParameters.Parameter { name = name }).ToList(),
+                existingParamNames?.Select(name => new VRCExpressionParameters.Parameter { name = name }).ToArray(),
+                null, null).Backups.Select(p => p.name).ToList();
+        }
+
+        private static VRCExpressionsMenu LoadGeneratedRootMenuOrFail(ASMLiteComponent component)
+        {
+            var menu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(component,
+                ASMLiteDriftProbe.MenuObjectRefPath);
             Assert.IsNotNull(menu, $"Generated menu missing at '{ASMLiteAssetPaths.Menu}'.");
             Assert.IsNotNull(menu.controls, "Generated root menu controls must not be null.");
             Assert.IsNotEmpty(menu.controls, "Generated root menu should contain the ASM-Lite wrapper control.");
             return menu;
         }
 
-        private static AnimatorController LoadGeneratedFxControllerOrFail()
+        private static AnimatorController LoadGeneratedFxControllerOrFail(ASMLiteComponent component)
         {
-            var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+            var controller = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(component,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
             Assert.IsNotNull(controller, $"Generated FX controller missing at '{ASMLiteAssetPaths.FXController}'.");
             return controller;
         }

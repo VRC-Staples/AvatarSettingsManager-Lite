@@ -1,5 +1,6 @@
 using NUnit.Framework;
 using System.Linq;
+using UnityEditor;
 using UnityEngine;
 using ASMLite.Editor;
 
@@ -18,10 +19,7 @@ namespace VF.Model
 namespace ASMLite.Tests.Editor
 {
     /// <summary>
-    /// Migration integration invariants for stale VRCFury component cleanup.
-    /// These tests exercise MigrateStaleVRCFuryComponents() end-to-end against real
-    /// ASMLite fixture graphs and exact VF.Model.VRCFury full-name matching semantics,
-    /// verifying duplicate collapse while preserving one delivery component.
+    /// Stale delivery cleanup must preserve VRCFury features not proven to be duplicate ASM-Lite registrations.
     /// </summary>
     [TestFixture]
     [Category("Headless")]
@@ -71,7 +69,7 @@ namespace ASMLite.Tests.Editor
             try
             {
                 ASMLiteTestFixtures.TearDownTestAvatar(_ctx?.AvatarGo);
-                _sourceMigrationAssetsBaseline?.Restore();
+                // Restoring first would hide writes to the shipped prefab or its metadata.
                 _sourceMigrationAssetsBaseline?.AssertUnchanged(SuiteName);
             }
             finally
@@ -91,8 +89,34 @@ namespace ASMLite.Tests.Editor
                 ASMLiteAssetPaths.Prefab,
             };
 
-        private static string FullNameOrNull(Component c)
-            => c == null ? "<null>" : c.GetType().FullName ?? "<null>";
+        private VF.Model.VRCFury AddFullController(Object fx, Object menu, Object parameters, string prefix = "")
+        {
+            var vf = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
+            vf.content = new VF.Model.Feature.FullController
+            {
+                controllers = new[] { new VF.Model.Feature.ControllerEntry { type = 5, controller = new VF.Model.Feature.ObjectRef { objRef = fx } } },
+                menus = new[] { new VF.Model.Feature.MenuEntry { prefix = prefix, menu = new VF.Model.Feature.ObjectRef { objRef = menu } } },
+                prms = new[] { new VF.Model.Feature.ParameterEntry { parameters = new VF.Model.Feature.ObjectRef { objRef = parameters } } },
+                controller = new VF.Model.Feature.ObjectRef { objRef = fx },
+                menu = new VF.Model.Feature.ObjectRef { objRef = menu },
+                parameters = new VF.Model.Feature.ObjectRef { objRef = parameters },
+            };
+            return vf;
+        }
+
+        private VF.Model.VRCFury AddOwnedFullController(string prefix = "")
+            => AddFullController(
+                AssetDatabase.LoadAssetAtPath<UnityEditor.Animations.AnimatorController>(ASMLiteAssetPaths.FXController),
+                AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu>(ASMLiteAssetPaths.Menu),
+                AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams),
+                prefix);
+
+        private VF.Model.VRCFury AddMoveMenu()
+        {
+            var vf = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
+            vf.content = new VF.Model.Feature.MoveMenuItem { fromPath = "User Menu", toPath = "Tools/User Menu" };
+            return vf;
+        }
 
         private static void AddAvatarParam(AsmLiteTestContext ctx, string name, VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.ValueType type, float defaultValue = 0f)
         {
@@ -146,120 +170,110 @@ namespace ASMLite.Tests.Editor
             UnityEditor.AssetDatabase.SaveAssets();
         }
 
-        // ── Migration duplicate cleanup
-
-        [Test, Category("Integration")]
-        public void Migration_CollapsesDuplicateVRCFuryTypeNameMatches()
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Migration_CollapsesEquivalentOwnedFullControllers_PreservingUnrelatedFeatures(bool unrelatedFirst)
         {
-            var first = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var second = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            Assert.IsNotNull(first, "setup failure, failed adding first VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(second, "setup failure, failed adding second VF.Model.VRCFury stub component.");
+            var before = unrelatedFirst ? AddMoveMenu() : null;
+            var owned = AddOwnedFullController();
+            var duplicate = AddOwnedFullController();
+            var moveMenu = unrelatedFirst ? before : AddMoveMenu();
+            var foreign = AddFullController(_ctx.Ctrl, _ctx.MenuAsset, _ctx.ParamsAsset);
+            var collider = _ctx.Comp.gameObject.AddComponent<BoxCollider>();
+            string authoredMove = EditorJsonUtility.ToJson(moveMenu);
+            string authoredController = EditorJsonUtility.ToJson(foreign);
 
-            string fullName = first.GetType().FullName;
-            Assert.AreEqual("VF.Model.VRCFury", fullName,
-                $"malformed test setup, expected exact full name VF.Model.VRCFury but got '{fullName ?? "<null>"}'.");
-
-            int beforeTargets = 0;
-            foreach (var c in _ctx.Comp.gameObject.GetComponents<Component>())
-            {
-                if (c != null && c.GetType().FullName == "VF.Model.VRCFury")
-                    beforeTargets++;
-            }
-            Assert.Greater(beforeTargets, 1,
-                $"setup failure, expected at least two stale VRCFury components before migration. beforeTargets={beforeTargets}.");
-
-            ASMLiteBuilder.MigrateStaleVRCFuryComponents(_ctx.Comp);
-
-            int afterTargets = 0;
-            foreach (var c in _ctx.Comp.gameObject.GetComponents<Component>())
-            {
-                if (c != null && c.GetType().FullName == "VF.Model.VRCFury")
-                    afterTargets++;
-            }
-
-            Assert.AreEqual(1, afterTargets,
-                $"migration must collapse duplicate components and preserve one VF delivery component. beforeTargets={beforeTargets}, afterTargets={afterTargets}.");
+            Assert.AreEqual(1, ASMLiteBuilder.MigrateStaleVRCFuryComponentsWithReport(_ctx.Comp));
+            Assert.IsTrue(duplicate == null, "Only the equivalent owned registration should be destroyed.");
+            CollectionAssert.AreEquivalent(new[] { owned, moveMenu, foreign }, _ctx.Comp.GetComponents<VF.Model.VRCFury>());
+            Assert.AreSame(collider, _ctx.Comp.GetComponent<BoxCollider>());
+            Assert.AreEqual(authoredMove, EditorJsonUtility.ToJson(moveMenu));
+            Assert.AreEqual(authoredController, EditorJsonUtility.ToJson(foreign));
+            Assert.AreEqual(0, ASMLiteBuilder.MigrateStaleVRCFuryComponentsWithReport(_ctx.Comp));
         }
 
-        // ── Migration non-target preservation
-
-        [Test, Category("Integration")]
-        public void Migration_PreservesNonTargetComponentsInMixedSet()
+        [Test]
+        public void Migration_PreservesFullControllersWithDistinctPayloadsOrUnprovenBindings()
         {
-            var staleA = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var staleB = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var preserved = _ctx.Comp.gameObject.AddComponent<BoxCollider>();
-
-            Assert.IsNotNull(staleA, "setup failure, failed adding first VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(staleB, "setup failure, failed adding second VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(preserved, "setup failure, failed adding non-target BoxCollider component.");
-            Assert.AreEqual("VF.Model.VRCFury", staleA.GetType().FullName,
-                $"malformed test setup, expected exact stale full name VF.Model.VRCFury but got '{FullNameOrNull(staleA)}'.");
-            Assert.AreEqual(typeof(BoxCollider).FullName, preserved.GetType().FullName,
-                $"malformed test setup, expected BoxCollider full name '{typeof(BoxCollider).FullName}' but got '{FullNameOrNull(preserved)}'.");
-
-            ASMLiteBuilder.MigrateStaleVRCFuryComponents(_ctx.Comp);
-
-            int staleCount = 0;
-            int boxCount = 0;
-            foreach (var c in _ctx.Comp.gameObject.GetComponents<Component>())
+            var owned = AddOwnedFullController();
+            var differentPrefix = AddOwnedFullController("User Tools");
+            var legacyFeatures = AddOwnedFullController();
+            legacyFeatures.features = new object[] { new VF.Model.Feature.MoveMenuItem { fromPath = "User", toPath = "Tools/User" } };
+            var extraMenu = AddOwnedFullController();
+            var content = (VF.Model.Feature.FullController)extraMenu.content;
+            content.menus = new[] { content.menus[0], new VF.Model.Feature.MenuEntry { menu = new VF.Model.Feature.ObjectRef { objRef = _ctx.MenuAsset } } };
+            // A complete registration with canonical filenames is not proof of ownership.
+            Object CopyOutsideOwnedGraph(string template)
             {
-                if (c == null) continue;
-                string name = c.GetType().FullName;
-                if (name == "VF.Model.VRCFury") staleCount++;
-                if (name == typeof(BoxCollider).FullName) boxCount++;
+                string path = ASMLiteAssetPaths.InGeneratedDirectory(ASMLiteTestFixtures.TempDir, template);
+                Assert.IsTrue(AssetDatabase.CopyAsset(template, path));
+                var asset = AssetDatabase.LoadMainAssetAtPath(path);
+                Assert.IsNotNull(asset);
+                return asset;
             }
 
-            Assert.AreEqual(1, staleCount,
-                $"migration must collapse stale VF.Model.VRCFury duplicates down to one preserved component. staleCount={staleCount}.");
-            Assert.GreaterOrEqual(boxCount, 1,
-                $"migration must preserve non-target components. expected BoxCollider survivor, boxCount={boxCount}.");
+            var fx = CopyOutsideOwnedGraph(ASMLiteAssetPaths.FXController);
+            var menu = CopyOutsideOwnedGraph(ASMLiteAssetPaths.Menu);
+            var parameters = CopyOutsideOwnedGraph(ASMLiteAssetPaths.ExprParams);
+            var foreign = AddFullController(fx, menu, parameters);
+            var foreignDuplicate = AddFullController(fx, menu, parameters);
+
+            Assert.AreEqual(0, ASMLiteBuilder.MigrateStaleVRCFuryComponentsWithReport(_ctx.Comp));
+            CollectionAssert.AreEquivalent(new[] { owned, differentPrefix, legacyFeatures, extraMenu, foreign, foreignDuplicate },
+                _ctx.Comp.GetComponents<VF.Model.VRCFury>());
         }
 
-        // ── Null component no-op
-
-        [Test, Category("Integration")]
-        public void Migration_NullComponent_DoesNotThrow()
+        [TestCase(true, true)]
+        [TestCase(true, false)]
+        [TestCase(false, true)]
+        [TestCase(false, false)]
+        public void LiveRefresh_PreservesAuthoredFeatureRegardlessOfComponentOrder(bool unrelatedFirst, bool authoredMoveMenu)
         {
-            Assert.DoesNotThrow(() => ASMLiteBuilder.MigrateStaleVRCFuryComponents(null),
-                "migration must no-op when ASMLiteComponent is null.");
-        }
-
-        // ── Idempotent migration cleanup
-
-        [Test, Category("Integration")]
-        public void Migration_RepeatedCalls_AreIdempotentAndDoNotOverRemove()
-        {
-            var staleA = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var staleB = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var preserved = _ctx.Comp.gameObject.AddComponent<BoxCollider>();
-
-            Assert.IsNotNull(staleA, "setup failure, failed adding first VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(staleB, "setup failure, failed adding second VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(preserved, "setup failure, failed adding non-target BoxCollider component.");
-            Assert.AreEqual("VF.Model.VRCFury", staleA.GetType().FullName,
-                $"malformed test setup, expected exact stale full name VF.Model.VRCFury but got '{FullNameOrNull(staleA)}'.");
-
-            Assert.DoesNotThrow(() => { ASMLiteBuilder.MigrateStaleVRCFuryComponents(_ctx.Comp); },
-                "first migration invocation must not throw.");
-            Assert.DoesNotThrow(() => { ASMLiteBuilder.MigrateStaleVRCFuryComponents(_ctx.Comp); },
-                "second migration invocation must not throw (idempotency).");
-
-            int staleCount = 0;
-            int boxCount = 0;
-            foreach (var c in _ctx.Comp.gameObject.GetComponents<Component>())
+            var host = _ctx.Comp.gameObject;
+            var vfType = ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.VRCFury");
+            MonoBehaviour AddAuthoredFeature()
             {
-                if (c == null) continue;
-                string name = c.GetType().FullName;
-                if (name == "VF.Model.VRCFury") staleCount++;
-                if (name == typeof(BoxCollider).FullName) boxCount++;
+                var feature = (MonoBehaviour)host.AddComponent(vfType);
+                using var data = new SerializedObject(feature);
+                var featureType = ASMLiteFullControllerWiring.FindTypeByFullName(
+                    authoredMoveMenu ? "VF.Model.Feature.MoveMenuItem" : "VF.Model.Feature.FullController");
+                data.FindProperty("content").managedReferenceValue = System.Activator.CreateInstance(featureType, true);
+                if (authoredMoveMenu)
+                {
+                    data.FindProperty("content.fromPath").stringValue = "User Menu";
+                    data.FindProperty("content.toPath").stringValue = "Tools/User Menu";
+                }
+                else
+                {
+                    data.FindProperty(ASMLiteDriftProbe.ControllersArrayPath).arraySize = 1;
+                    data.FindProperty(ASMLiteDriftProbe.ControllerTypePath).intValue = 5;
+                    data.FindProperty(ASMLiteDriftProbe.ControllerObjectRefPath).objectReferenceValue = _ctx.Ctrl;
+                    data.FindProperty(ASMLiteDriftProbe.ControllerMirrorPath).objectReferenceValue = _ctx.Ctrl;
+                }
+                data.ApplyModifiedPropertiesWithoutUndo();
+                return feature;
             }
 
-            Assert.AreEqual(1, staleCount,
-                $"idempotent migration must preserve exactly one VF.Model.VRCFury delivery component after repeated calls. staleCount={staleCount}.");
-            Assert.GreaterOrEqual(boxCount, 1,
-                $"repeated migration calls must not remove non-target components. boxCount={boxCount}.");
+            var authored = unrelatedFirst ? AddAuthoredFeature() : null;
+            var setup = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(host, _ctx.Comp, "Mixed host setup");
+            Assert.IsTrue(setup.Success, setup.ToLogString());
+            var delivery = ASMLiteFullControllerWiring.FindLiveVrcFuryComponent(host);
+            Assert.IsNotNull(delivery);
+            if (!unrelatedFirst)
+                authored = AddAuthoredFeature();
+            string baseline = EditorJsonUtility.ToJson(authored);
+            using (var data = new SerializedObject(delivery))
+            {
+                data.FindProperty(ASMLiteDriftProbe.MenuPrefixPath).stringValue = "Stale";
+                data.ApplyModifiedPropertiesWithoutUndo();
+            }
+
+            var refresh = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(host, _ctx.Comp, "Mixed host refresh");
+            Assert.IsTrue(refresh.Success, refresh.ToLogString());
+            Assert.AreSame(delivery, ASMLiteFullControllerWiring.FindLiveVrcFuryComponent(host));
+            Assert.AreEqual(string.Empty, ASMLiteTestFixtures.ReadSerializedMenuPrefix(delivery));
+            Assert.AreEqual(baseline, EditorJsonUtility.ToJson(authored));
+            CollectionAssert.AreEquivalent(new[] { delivery, authored }, host.GetComponents(vfType));
         }
 
         // ── Rebuild prep selective cleanup
@@ -267,12 +281,9 @@ namespace ASMLite.Tests.Editor
         [Test, Category("Integration")]
         public void RebuildPrep_MixedLegacyState_RemovesOnlyObsoleteArtifacts()
         {
-            var staleA = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var staleB = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
-            var preservedCollider = _ctx.Comp.gameObject.AddComponent<BoxCollider>();
-            Assert.IsNotNull(staleA, "setup failure, failed adding first VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(staleB, "setup failure, failed adding second VF.Model.VRCFury stub component.");
-            Assert.IsNotNull(preservedCollider, "setup failure, failed adding preserved BoxCollider component.");
+            var authoredMove = AddMoveMenu();
+            var owned = AddOwnedFullController();
+            var stale = AddOwnedFullController();
 
             _ctx.Ctrl.AddLayer(new UnityEditor.Animations.AnimatorControllerLayer
             {
@@ -316,10 +327,14 @@ namespace ASMLite.Tests.Editor
                 }
             };
 
+            var legacyPresets = UnityEditor.AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu>(
+                ASMLiteAssetPaths.GeneratedDir + "/ASMLite_Presets_Menu.asset");
+            Assert.IsNotNull(legacyPresets, "Selective cleanup setup requires the package-owned presets menu marker.");
             _ctx.AvDesc.expressionsMenu.controls.Add(new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu.Control
             {
                 name = "Settings Manager",
                 type = VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu.Control.ControlType.SubMenu,
+                subMenu = legacyPresets,
             });
             _ctx.AvDesc.expressionsMenu.controls.Add(new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu.Control
             {
@@ -331,6 +346,8 @@ namespace ASMLite.Tests.Editor
             Assert.IsTrue(first.AvatarDescriptorFound, "rebuild prep should find avatar descriptor for fixture avatar.");
             Assert.AreEqual(1, first.StaleVrcFuryRemoved,
                 $"rebuild prep should collapse stale VRCFury duplicates down to one removal. removed={first.StaleVrcFuryRemoved}.");
+            Assert.IsTrue(stale == null);
+            CollectionAssert.AreEquivalent(new[] { authoredMove, owned }, _ctx.Comp.GetComponents<VF.Model.VRCFury>());
             Assert.Greater(first.Cleanup.FxLayersRemoved, 0,
                 $"rebuild prep should remove legacy ASMLite FX layers. removed={first.Cleanup.FxLayersRemoved}.");
             Assert.Greater(first.Cleanup.FxParamsRemoved, 0,
@@ -380,13 +397,16 @@ namespace ASMLite.Tests.Editor
             AddAvatarParam(_ctx, deterministicSource, VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.ValueType.Float, 0.5f);
             AddUserOwnedArtifacts(_ctx);
 
-            var generatedExprParams = UnityEditor.AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(generatedExprParams, "generated expression-parameters asset must exist for detach/recover continuity setup.");
-            generatedExprParams.parameters = new[]
+            Assert.GreaterOrEqual(ASMLiteBuilder.Build(_ctx.Comp), 0, "Generate an avatar-owned working graph before seeding legacy storage.");
+            var generatedExprParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(
+                _ctx.Comp, ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
+            StringAssert.EndsWith("/WorkingAssets/ASMLite_Params.asset", AssetDatabase.GetAssetPath(generatedExprParams));
+            generatedExprParams.parameters = generatedExprParams.parameters.Concat(new[]
             {
                 new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.Parameter { name = unmatchedLegacy, valueType = VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.ValueType.Float, defaultValue = 0.1f, saved = true, networkSynced = true },
                 new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S_", valueType = VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.ValueType.Float, defaultValue = 0.2f, saved = true, networkSynced = true },
-            };
+            }).ToArray();
             UnityEditor.EditorUtility.SetDirty(generatedExprParams);
             UnityEditor.AssetDatabase.SaveAssets();
 
@@ -425,7 +445,9 @@ namespace ASMLite.Tests.Editor
             Assert.GreaterOrEqual(buildResult, 0,
                 $"build should succeed after detach/recover continuity validation. result={buildResult}.");
 
-            generatedExprParams = UnityEditor.AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+            generatedExprParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(recovered,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsNotNull(generatedExprParams, "generated expression-parameters asset must exist after detach/recover rebuild.");
             Assert.IsTrue(generatedExprParams.parameters.Any(p => p != null && p.name == unmatchedLegacy),
                 "unmatched but well-formed legacy backup aliases must remain preserved after detach/recover rebuild.");

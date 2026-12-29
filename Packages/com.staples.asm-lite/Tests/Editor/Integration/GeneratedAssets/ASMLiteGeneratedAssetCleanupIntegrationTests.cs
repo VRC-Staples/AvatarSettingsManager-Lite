@@ -115,10 +115,14 @@ namespace ASMLite.Tests.Editor
 
         private static void SeedLegacyAsmLiteMenu(AsmLiteTestContext ctx)
         {
+            var presets = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(
+                ASMLiteAssetPaths.GeneratedDir + "/ASMLite_Presets_Menu.asset");
+            Assert.IsNotNull(presets, "Legacy cleanup setup requires the package-owned presets menu.");
             ctx.AvDesc.expressionsMenu.controls.Add(new VRCExpressionsMenu.Control
             {
                 name = "Settings Manager",
                 type = VRCExpressionsMenu.Control.ControlType.SubMenu,
+                subMenu = presets,
             });
             EditorUtility.SetDirty(ctx.AvDesc.expressionsMenu);
             AssetDatabase.SaveAssets();
@@ -144,10 +148,10 @@ namespace ASMLite.Tests.Editor
             return items.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedExpressionParameter);
         }
 
-        private static int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
+        private int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
         {
             if (rootMenu?.controls == null) return 0;
-            return rootMenu.controls.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl);
+            return rootMenu.controls.Count(control => ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, _ctx.AvDesc));
         }
 
         private static int FindFxLayerIndex(VRCAvatarDescriptor avDesc)
@@ -214,17 +218,15 @@ namespace ASMLite.Tests.Editor
 
         private string CreateVendorizedMirrorForTest(string avatarName, string aid)
         {
-            string root = EnsureAssetFolder("Assets", "ASM-Lite");
-            string avatarFolder = CreateUniqueOwnedAvatarFolder(root, avatarName, aid);
-            string generatedFolder = EnsureAssetFolder(avatarFolder, "GeneratedAssets");
-
-            CopyPackageAssetToMirror(ASMLiteAssetPaths.FXController, generatedFolder);
-            CopyPackageAssetToMirror(ASMLiteAssetPaths.ExprParams, generatedFolder);
-            CopyPackageAssetToMirror(ASMLiteAssetPaths.Menu, generatedFolder);
-
-            AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
-            return generatedFolder;
+            var generatedMenu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(_ctx.Comp,
+                ASMLiteDriftProbe.MenuObjectRefPath);
+            string sourceDirectory = Path.GetDirectoryName(AssetDatabase.GetAssetPath(generatedMenu)).Replace('\\', '/');
+            var mirror = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(_ctx.AvDesc, sourceDirectory);
+            Assert.IsTrue(mirror.Success, aid + ": " + mirror.Message);
+            _ownedVendorizedAvatarFolders.Add(Path.GetDirectoryName(mirror.TargetPath).Replace('\\', '/'));
+            var finalized = ASMLiteGeneratedAssetMirrorService.FinalizeVendorizedMirror(mirror);
+            Assert.IsTrue(finalized.Success, aid + ": " + finalized.Message);
+            return mirror.TargetPath;
         }
 
         private string CreateUniqueOwnedAvatarFolder(string root, string avatarName, string aid)
@@ -723,8 +725,58 @@ namespace ASMLite.Tests.Editor
             EditorUtility.SetDirty(_ctx.Comp);
             AssetDatabase.SaveAssets();
 
-            Assert.AreEqual(1, CountMenuAssetsUnderPrefix(_ctx.AvDesc.expressionsMenu, vendorizedDir, new System.Collections.Generic.HashSet<VRCExpressionsMenu>()),
-                "ReturnAttachedVendorizedToPackageManaged_DeletesVendorizedMirrorFolder: setup failure, expected mirrored menu root reference before return-to-managed cleanup.");
+            Assert.AreEqual(2 + 3 * _ctx.Comp.slotCount,
+                CountMenuAssetsUnderPrefix(_ctx.AvDesc.expressionsMenu, vendorizedDir, new System.Collections.Generic.HashSet<VRCExpressionsMenu>()),
+                "ReturnAttachedVendorizedToPackageManaged_DeletesVendorizedMirrorFolder: setup must mirror the complete configured menu graph before return-to-managed cleanup.");
+
+            var originalMenu = _ctx.AvDesc.expressionsMenu;
+            string presetsPath = vendorizedDir + "/" + ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName;
+            var presets = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(presetsPath);
+            Assert.That(presets, Is.Not.Null);
+            string presetsGuid = AssetDatabase.AssetPathToGUID(presetsPath);
+            var link = new VRCExpressionsMenu.Control
+            {
+                name = "Shared presets",
+                type = VRCExpressionsMenu.Control.ControlType.SubMenu,
+                subMenu = presets,
+            };
+
+            var otherAvatar = new GameObject("Inactive avatar sharing presets");
+            var otherMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+            try
+            {
+                otherAvatar.SetActive(false);
+                otherMenu.controls = new List<VRCExpressionsMenu.Control> { link };
+                otherAvatar.AddComponent<VRCAvatarDescriptor>().expressionsMenu = otherMenu;
+                var blocked = ASMLiteLifecycleTransactionService.ExecuteAttachedReturnToPackageManaged(_ctx.Comp, _ctx.AvDesc);
+                Assert.That(blocked.Success, Is.False, blocked.Message);
+                Assert.That(blocked.RollbackSucceeded, Is.True, blocked.Message);
+                Assert.That(blocked.ContextPath, Does.Contain(otherAvatar.name));
+                Assert.That(_ctx.Comp.useVendorizedGeneratedAssets, Is.True);
+                Assert.That(_ctx.AvDesc.expressionsMenu, Is.SameAs(originalMenu));
+                Assert.That(otherMenu.controls[0].subMenu, Is.SameAs(presets));
+                Assert.That(AssetDatabase.AssetPathToGUID(presetsPath), Is.EqualTo(presetsGuid));
+            }
+            finally
+            {
+                Object.DestroyImmediate(otherAvatar);
+                Object.DestroyImmediate(otherMenu);
+            }
+
+            // A saved menu can still be in use when none of its consuming avatars are loaded.
+            var sentinel = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(userOwnedSiblingAsset);
+            sentinel.controls.Add(link);
+            EditorUtility.SetDirty(sentinel);
+            AssetDatabase.SaveAssetIfDirty(sentinel);
+            var persistedBlock = ASMLiteLifecycleTransactionService.ExecuteAttachedReturnToPackageManaged(_ctx.Comp, _ctx.AvDesc);
+            Assert.That(persistedBlock.Success, Is.False, persistedBlock.Message);
+            Assert.That(persistedBlock.RollbackSucceeded, Is.True, persistedBlock.Message);
+            Assert.That(persistedBlock.ContextPath, Is.EqualTo(userOwnedSiblingAsset));
+            Assert.That(sentinel.controls[1].subMenu, Is.SameAs(presets));
+            Assert.That(AssetDatabase.AssetPathToGUID(presetsPath), Is.EqualTo(presetsGuid));
+            sentinel.controls.RemoveAt(1);
+            EditorUtility.SetDirty(sentinel);
+            AssetDatabase.SaveAssetIfDirty(sentinel);
 
             bool restored = ASMLiteWindow.TryReturnAttachedVendorizedToPackageManaged(_ctx.Comp, _ctx.AvDesc);
 
@@ -792,6 +844,33 @@ namespace ASMLite.Tests.Editor
                 "ReturnAttachedVendorizedToPackageManaged_DeleteFailure_RollsBackToVendorizedState: setup should retarget live FullController references to vendorized assets before attached-return rollback validation.");
             AssertLiveFullControllerReferencesUnderPrefix(vendorizedDir, "ReturnAttachedVendorizedToPackageManaged_DeleteFailure_RollsBackToVendorizedState setup should leave live FullController references on vendorized assets before return rollback validation.");
 
+            var vendorRoot = _ctx.AvDesc.expressionsMenu;
+            var packageRoot = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            Assert.IsNotNull(packageRoot);
+            var mixed = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+            try
+            {
+                mixed.controls = new List<VRCExpressionsMenu.Control>
+                {
+                    new VRCExpressionsMenu.Control { type = VRCExpressionsMenu.Control.ControlType.SubMenu, subMenu = vendorRoot },
+                    new VRCExpressionsMenu.Control { type = VRCExpressionsMenu.Control.ControlType.SubMenu, subMenu = packageRoot },
+                };
+                _ctx.AvDesc.expressionsMenu = mixed;
+                using var injection = ASMLiteLifecycleTransactionService.PushFailurePointForTesting(
+                    ASMLiteLifecycleTransactionTestFailurePoint.DuringReturnVerify);
+                var result = ASMLiteLifecycleTransactionService.ExecuteAttachedReturnToPackageManaged(_ctx.Comp, _ctx.AvDesc);
+                Assert.AreEqual(ASMLiteLifecycleTransactionStage.Verify, result.FailedStage, result.ToLogString());
+                Assert.IsTrue(result.RollbackSucceeded, result.ToLogString());
+                Assert.AreSame(mixed, _ctx.AvDesc.expressionsMenu);
+                Assert.AreSame(vendorRoot, mixed.controls[0].subMenu);
+                Assert.AreSame(packageRoot, mixed.controls[1].subMenu, "An originally package-managed edge must not be vendorized by rollback.");
+            }
+            finally
+            {
+                _ctx.AvDesc.expressionsMenu = vendorRoot;
+                Object.DestroyImmediate(mixed);
+            }
+
             using (ASMLiteGeneratedAssetMirrorService.PushFailurePointForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.DuringVendorizedFolderDelete))
             {
                 var result = ASMLiteLifecycleTransactionService.ExecuteAttachedReturnToPackageManaged(_ctx.Comp, _ctx.AvDesc);
@@ -850,6 +929,15 @@ namespace ASMLite.Tests.Editor
                     ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
                     "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: setup should classify the detached avatar as eligible for detached recovery before failure injection.");
 
+                var original = ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null);
+                var menu = _ctx.AvDesc.expressionsMenu;
+                var parameters = _ctx.AvDesc.expressionParameters;
+                var fx = (AnimatorController)_ctx.AvDesc.baseAnimationLayers[FindFxLayerIndex(_ctx.AvDesc)].animatorController;
+                var menuBefore = EditorJsonUtility.ToJson(menu);
+                var parametersBefore = EditorJsonUtility.ToJson(parameters);
+                var fxLayers = fx.layers.Select(layer => layer.stateMachine).ToArray();
+                var routing = _ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing");
+
                 using (ASMLiteLifecycleTransactionService.PushFailurePointForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringDetachedRecoveryVerify))
                 {
                     var result = ASMLiteLifecycleTransactionService.ExecuteDetachedReturnToPackageManagedRecovery(
@@ -868,15 +956,20 @@ namespace ASMLite.Tests.Editor
                         "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: detached recovery should record the reattach attempt before verify-stage failure.");
                     Assert.IsFalse(result.ReattachSucceeded,
                         "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: detached recovery should report reattach failure after verify-stage failure destroys the partial prefab.");
-                    Assert.AreEqual(ASMLiteInstallationState.NotInstalled, result.RecoveredState,
-                        "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: detached recovery should report the best-effort recovered state after tearing down the partial prefab.");
+                    Assert.IsTrue(result.RollbackSucceeded, result.ToLogString());
+                    Assert.AreEqual(original, result.RecoveredState);
                 }
 
                 Assert.IsNull(_ctx.AvDesc.GetComponentInChildren<ASMLiteComponent>(true),
                     "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: detached recovery verify failure should not leave a partial ASM-Lite prefab attached.");
-                Assert.AreEqual(ASMLiteInstallationState.NotInstalled,
-                    ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
-                    "DetachedRecovery_VerifyFailure_ReportsBestEffortStateWithoutLeavingPartialPrefab: detached recovery verify failure should clean direct-delivery runtime markers instead of leaving the avatar half-restored.");
+                Assert.AreEqual(original, ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null));
+                Assert.AreSame(menu, _ctx.AvDesc.expressionsMenu);
+                Assert.AreSame(parameters, _ctx.AvDesc.expressionParameters);
+                Assert.AreSame(fx, _ctx.AvDesc.baseAnimationLayers[FindFxLayerIndex(_ctx.AvDesc)].animatorController);
+                Assert.AreEqual(menuBefore, EditorJsonUtility.ToJson(menu));
+                Assert.AreEqual(parametersBefore, EditorJsonUtility.ToJson(parameters));
+                CollectionAssert.AreEqual(fxLayers, fx.layers.Select(layer => layer.stateMachine).ToArray());
+                Assert.AreSame(routing, _ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing"));
             }
             finally
             {
@@ -917,6 +1010,7 @@ namespace ASMLite.Tests.Editor
                     ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
                     "DetachedRecovery_PreFinalizeFailure_PreservesLegacyMoveMenuHelperForRetry: setup should classify the avatar as eligible for detached recovery before pre-finalize recovery failure injection.");
 
+                var original = ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null);
                 using (ASMLiteLifecycleTransactionService.PushFailurePointForTesting(ASMLiteLifecycleTransactionTestFailurePoint.BeforeDetachedRecoveryRoutingFinalize))
                 {
                     var result = ASMLiteLifecycleTransactionService.ExecuteDetachedReturnToPackageManagedRecovery(
@@ -935,13 +1029,45 @@ namespace ASMLite.Tests.Editor
                     "DetachedRecovery_PreFinalizeFailure_PreservesLegacyMoveMenuHelperForRetry: pre-finalize recovery failure should not leave a partial ASM-Lite prefab attached.");
                 Assert.AreEqual(1, CountMatchingMoveMenuHelpers(_ctx.AvDesc, legacyFromPath, legacyToPath),
                     "DetachedRecovery_PreFinalizeFailure_PreservesLegacyMoveMenuHelperForRetry: detached recovery must preserve the legacy MoveMenu continuity helper when recovery fails before finalization succeeds.");
-                Assert.AreEqual(ASMLiteInstallationState.NotInstalled,
-                    ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
-                    "DetachedRecovery_PreFinalizeFailure_PreservesLegacyMoveMenuHelperForRetry: pre-finalize recovery failure should still report the cleaned best-effort state after tearing down the partial prefab.");
+                Assert.AreEqual(original, ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null));
+                Assert.IsNull(_ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing"));
             }
             finally
             {
                 UnityEngine.Object.DestroyImmediate(window);
+            }
+        }
+
+        [Test, Category("Integration")]
+        public void VendorizedMirror_RetargetsGeneratedMenuTreeToMirror()
+        {
+            _ctx.Comp.slotCount = 1;
+            BuildOrFail(_ctx, nameof(VendorizedMirror_RetargetsGeneratedMenuTreeToMirror));
+            ASMLiteGeneratedAssetMirrorResult mirror = null;
+            try
+            {
+                var generatedMenu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(_ctx.Comp,
+                    ASMLiteDriftProbe.MenuObjectRefPath);
+                string generatedDirectory = Path.GetDirectoryName(AssetDatabase.GetAssetPath(generatedMenu))?.Replace('\\', '/');
+                mirror = ASMLiteGeneratedAssetMirrorService.StageVendorizedMirror(_ctx.AvDesc, generatedDirectory);
+                Assert.IsTrue(mirror != null && mirror.Success, mirror?.Message);
+
+                var root = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(mirror.TargetPath + "/ASMLite_Menu.asset");
+                Assert.IsNotNull(root);
+                var presets = root.controls.Single().subMenu;
+                Assert.IsNotNull(presets);
+                Assert.AreEqual(mirror.TargetPath + "/ASMLite_Presets_Menu.asset", AssetDatabase.GetAssetPath(presets));
+                var slot = presets.controls.Single().subMenu;
+                Assert.IsNotNull(slot);
+                Assert.AreEqual(mirror.TargetPath + "/ASMLite_Slot1_Menu.asset", AssetDatabase.GetAssetPath(slot));
+                Assert.AreEqual(mirror.TargetPath + "/ASMLite_Slot1_ConfirmMenu.asset",
+                    AssetDatabase.GetAssetPath(slot.controls.First().subMenu));
+                Assert.AreEqual(mirror.TargetPath + "/ASMLite_Slot1_ResetConfirmMenu.asset",
+                    AssetDatabase.GetAssetPath(slot.controls.Last().subMenu));
+            }
+            finally
+            {
+                DeleteVendorizedAvatarFolderIfPresent(mirror?.TargetPath);
             }
         }
 

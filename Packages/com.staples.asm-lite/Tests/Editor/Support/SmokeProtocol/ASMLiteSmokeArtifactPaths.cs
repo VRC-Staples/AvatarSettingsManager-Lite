@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -106,6 +107,7 @@ namespace ASMLite.Tests.Editor
         private const string EventsLogFileName = "events.ndjson";
         private const string HostStateFileName = "host-state.json";
         private const string RunsDirectoryName = "runs";
+        private const string RunDirectoryPrefix = "run-";
         private const string ResultFileName = "result.json";
         private const string FailureFileName = "failure.json";
         private const string EventsSliceFileName = "events.slice.ndjson";
@@ -163,7 +165,7 @@ namespace ASMLite.Tests.Editor
                 throw new InvalidOperationException("runOrdinal must be greater than zero.");
 
             string normalizedSuiteId = NormalizePortableIdentifier(suiteId, nameof(suiteId));
-            string runDirectoryName = $"run-{runOrdinal:D4}-{normalizedSuiteId}";
+            string runDirectoryName = RunDirectoryPrefix + runOrdinal.ToString("D4", CultureInfo.InvariantCulture) + "-" + normalizedSuiteId;
             ValidatePortablePathSegment(runDirectoryName, "run directory name");
             return runDirectoryName;
         }
@@ -171,6 +173,47 @@ namespace ASMLite.Tests.Editor
         internal string GetRunDirectoryPath(int runOrdinal, string suiteId)
         {
             return Path.Combine(RunsDirectoryPath, BuildRunDirectoryName(runOrdinal, suiteId));
+        }
+
+        internal int GetLastOccupiedRunOrdinal()
+        {
+            int lastOrdinal = 0;
+            foreach (string entry in Directory.EnumerateFileSystemEntries(RunsDirectoryPath))
+            {
+                string name = Path.GetFileName(entry);
+                if (!name.StartsWith(RunDirectoryPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                int start = RunDirectoryPrefix.Length;
+                int end = start;
+                while (end < name.Length && name[end] >= '0' && name[end] <= '9')
+                    end++;
+
+                if (end > start && end + 1 < name.Length && name[end] == '-')
+                {
+                    int ordinal = int.Parse(name.AsSpan(start, end - start), NumberStyles.None, CultureInfo.InvariantCulture);
+                    lastOrdinal = Math.Max(lastOrdinal, ordinal);
+                }
+            }
+
+            return lastOrdinal;
+        }
+
+        internal void CreateRunDirectory(int runOrdinal, string suiteId)
+        {
+            string destination = GetRunDirectoryPath(runOrdinal, suiteId);
+            string staging = Path.Combine(RunsDirectoryPath, ".reserve-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(staging);
+            try
+            {
+                // Directory.Move refuses an existing destination, even an empty attempt.
+                Directory.Move(staging, destination);
+            }
+            finally
+            {
+                if (Directory.Exists(staging))
+                    Directory.Delete(staging);
+            }
         }
 
         internal string GetResultPath(int runOrdinal, string suiteId)
@@ -309,6 +352,16 @@ namespace ASMLite.Tests.Editor
 
         internal static void WriteJsonAtomically(string targetPath, string jsonContent, Action<string> beforePromote)
         {
+            WriteAtomically(targetPath, jsonContent, beforePromote, replaceExisting: true);
+        }
+
+        internal static void WriteNewAtomically(string targetPath, string content)
+        {
+            WriteAtomically(targetPath, content, beforePromote: null, replaceExisting: false);
+        }
+
+        private static void WriteAtomically(string targetPath, string jsonContent, Action<string> beforePromote, bool replaceExisting)
+        {
             if (string.IsNullOrWhiteSpace(targetPath))
                 throw new InvalidOperationException("targetPath must not be blank.");
             if (string.IsNullOrWhiteSpace(jsonContent))
@@ -336,7 +389,7 @@ namespace ASMLite.Tests.Editor
 
                 beforePromote?.Invoke(tempPath);
 
-                PromoteTempFileWithRetry(tempPath, fullTargetPath);
+                PromoteTempFileWithRetry(tempPath, fullTargetPath, replaceExisting);
             }
             finally
             {
@@ -345,14 +398,14 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        private static void PromoteTempFileWithRetry(string tempPath, string fullTargetPath)
+        private static void PromoteTempFileWithRetry(string tempPath, string fullTargetPath, bool replaceExisting)
         {
             const int maxAttempts = 8;
             for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
                 try
                 {
-                    if (File.Exists(fullTargetPath))
+                    if (replaceExisting && File.Exists(fullTargetPath))
                         File.Replace(tempPath, fullTargetPath, null);
                     else
                         File.Move(tempPath, fullTargetPath);
@@ -488,7 +541,7 @@ namespace ASMLite.Tests.Editor
         {
             NormalizeAndValidateResultDocument(document ?? throw new InvalidOperationException("Smoke run result document is required."));
             string json = JsonUtility.ToJson(document, prettyPrint);
-            ASMLiteSmokeAtomicFileIo.WriteJsonAtomically(resultPath, json);
+            ASMLiteSmokeAtomicFileIo.WriteNewAtomically(resultPath, json);
         }
 
         internal static void NormalizeAndValidateFailureDocument(ASMLiteSmokeFailureDocument document)
@@ -529,7 +582,7 @@ namespace ASMLite.Tests.Editor
         {
             NormalizeAndValidateFailureDocument(document ?? throw new InvalidOperationException("Smoke failure document is required."));
             string json = JsonUtility.ToJson(document, prettyPrint);
-            ASMLiteSmokeAtomicFileIo.WriteJsonAtomically(failurePath, json);
+            ASMLiteSmokeAtomicFileIo.WriteNewAtomically(failurePath, json);
         }
 
         private static void NormalizeAndValidateArtifactPaths(ASMLiteSmokeArtifactReferences artifactPaths)

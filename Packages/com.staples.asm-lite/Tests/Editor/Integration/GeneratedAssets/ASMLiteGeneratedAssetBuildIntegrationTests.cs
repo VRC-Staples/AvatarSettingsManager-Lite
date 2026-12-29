@@ -44,7 +44,6 @@ namespace ASMLite.Tests.Editor
         public void SetUp()
         {
             s_classGeneratedAssetsBaseline?.Restore();
-            ASMLiteTestFixtures.ResetGeneratedExprParams();
             _testGeneratedAssetsBaseline = ASMLiteGeneratedAssetsFolderSnapshot.Capture(SuiteName);
             _ctx = ASMLiteTestFixtures.CreateTestAvatar();
             Assert.IsNotNull(_ctx, "Build_SlotCountOne_PopulatesExpectedGeneratedArtifacts: fixture creation returned null context.");
@@ -180,26 +179,30 @@ namespace ASMLite.Tests.Editor
             return buildResult;
         }
 
-        private static AnimatorController LoadGeneratedFxController()
+        private AnimatorController LoadGeneratedFxController()
         {
-            var ctrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+            var ctrl = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
             Assert.IsNotNull(ctrl,
                 $"Generated FX controller missing at '{ASMLiteAssetPaths.FXController}'.");
             return ctrl;
         }
 
-        private static VRCExpressionParameters LoadGeneratedExprParams()
+        private VRCExpressionParameters LoadGeneratedExprParams()
         {
-            var expr = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+            var expr = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsNotNull(expr,
                 $"Generated expression params missing at '{ASMLiteAssetPaths.ExprParams}'.");
             Assert.IsNotNull(expr.parameters, "Generated expression params list must not be null.");
             return expr;
         }
 
-        private static VRCExpressionsMenu LoadGeneratedRootMenu()
+        private VRCExpressionsMenu LoadGeneratedRootMenu()
         {
-            var menu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            var menu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(_ctx.Comp,
+                ASMLiteDriftProbe.MenuObjectRefPath);
             Assert.IsNotNull(menu,
                 $"Generated menu missing at '{ASMLiteAssetPaths.Menu}'.");
             Assert.IsNotNull(menu.controls, "Generated root menu controls must not be null.");
@@ -209,6 +212,10 @@ namespace ASMLite.Tests.Editor
         private static int CountASMLiteLayers(AnimatorController ctrl)
             => ctrl.layers.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer);
 
+        private string GeneratedPath(string templatePath)
+            => Path.GetDirectoryName(AssetDatabase.GetAssetPath(LoadGeneratedFxController()))
+                .Replace(Path.DirectorySeparatorChar, '/') + "/" + Path.GetFileName(templatePath);
+
         private static int CountASMLiteFxParams(AnimatorController ctrl)
             => ctrl.parameters.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxParameter);
 
@@ -216,10 +223,10 @@ namespace ASMLite.Tests.Editor
             => exprParams.parameters.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedExpressionParameter);
 
         private static int ExpectedGeneratedExprAsmParamCount(int slotCount, int discoveredParamCount)
-            => 1 + discoveredParamCount + (slotCount * discoveredParamCount);
+            => 1 + (slotCount * discoveredParamCount);
 
-        private static int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
-            => rootMenu.controls.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl);
+        private int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
+            => rootMenu.controls.Count(control => ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, _ctx.AvDesc));
 
         private static int CountDiscoveredNonASMLiteParams(VRCExpressionParameters exprParams)
         {
@@ -242,7 +249,7 @@ namespace ASMLite.Tests.Editor
                 .Count(g => g.Count() > 1);
 
         private static string[] ReadGeneratedBackupNames(ASMLiteGeneratedOutputSnapshot snapshot)
-            => (snapshot?.FxParameterNames ?? new string[0])
+            => (snapshot?.ExpressionParameterNames ?? new string[0])
                 .Where(name => !string.IsNullOrEmpty(name) && name.StartsWith("ASMLite_Bak_"))
                 .ToArray();
 
@@ -302,7 +309,7 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(1, asmLayerCount,
                 $"Build_SlotCountOne_PopulatesExpectedGeneratedArtifacts: expected 1 ASMLite_ layer for slotCount=1, got {asmLayerCount}.");
 
-            int expectedFxAsmParams = 1 + (1 * discoveredExpected) + discoveredExpected;
+            int expectedFxAsmParams = 1;
             int asmFxParamCount = CountASMLiteFxParams(generatedCtrl);
             Assert.AreEqual(expectedFxAsmParams, asmFxParamCount,
                 $"Build_SlotCountOne_PopulatesExpectedGeneratedArtifacts: generated FX ASMLite param count mismatch for slotCount=1. expected={expectedFxAsmParams}, got {asmFxParamCount}.");
@@ -315,6 +322,59 @@ namespace ASMLite.Tests.Editor
             int settingsManagerCount = CountSettingsManagerControls(generatedMenu);
             Assert.AreEqual(1, settingsManagerCount,
                 $"Build_SlotCountOne_PopulatesExpectedGeneratedArtifacts: expected one Settings Manager control in generated root menu. got {settingsManagerCount}.");
+        }
+
+        [TestCase(false), TestCase(true), Category("Integration")]
+        public void Rebuild_FromOwnedV11Delivery_PreservesLegacyBackups(bool keepWorkingGraph)
+        {
+            const string legacyBackup = "ASMLite_Bak_S4_RemovedSetting";
+            _ctx.Comp.slotCount = 1;
+            AddParam(_ctx, "Current", VRCExpressionParameters.ValueType.Int, 3f);
+            Assert.AreEqual(1, ASMLiteBuilder.Build(_ctx.Comp));
+            var vendorize = ASMLiteLifecycleTransactionService.ExecuteAttachedVendorize(_ctx.Comp, _ctx.AvDesc);
+            Assert.IsTrue(vendorize.Success, vendorize.Message);
+            string delivery = _ctx.Comp.vendorizedGeneratedAssetsPath;
+
+            // 1.1 copied all menus, but their submenu edges still referenced the package.
+            foreach (string guid in AssetDatabase.FindAssets("t:VRCExpressionsMenu", new[] { delivery }))
+            {
+                var menu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(AssetDatabase.GUIDToAssetPath(guid));
+                foreach (var control in menu.controls.Where(control => control.subMenu != null))
+                {
+                    string file = Path.GetFileName(AssetDatabase.GetAssetPath(control.subMenu));
+                    control.subMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.GeneratedDir + "/" + file);
+                    Assert.IsNotNull(control.subMenu);
+                }
+                EditorUtility.SetDirty(menu);
+                AssetDatabase.SaveAssetIfDirty(menu);
+            }
+
+            var prior = LoadGeneratedExprParams();
+            Assert.AreEqual(ASMLiteAssetPaths.InGeneratedDirectory(delivery, ASMLiteAssetPaths.ExprParams), AssetDatabase.GetAssetPath(prior));
+            prior.parameters = prior.parameters.Append(new VRCExpressionParameters.Parameter
+            {
+                name = legacyBackup, valueType = VRCExpressionParameters.ValueType.Float,
+                defaultValue = 0.25f, saved = true, networkSynced = false,
+            }).ToArray();
+            EditorUtility.SetDirty(prior);
+            AssetDatabase.SaveAssetIfDirty(prior);
+            if (!keepWorkingGraph)
+                Assert.IsTrue(AssetDatabase.DeleteAsset(ASMLiteGeneratedAssetMirrorService.ResolveAvatarWorkingDirectory(_ctx.AvDesc)));
+
+            var budget = ASMLiteBuilder.CalculateParameterBudget(_ctx.AvDesc,
+                ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(_ctx.Comp));
+            Assert.AreEqual(3, budget.Contribution, budget.Message);
+
+            var rebuilt = ASMLiteLifecycleTransactionService.ExecuteRebuild(_ctx.Comp, _ctx.AvDesc);
+            Assert.IsTrue(rebuilt.Completed);
+            var legacy = LoadGeneratedExprParams().parameters.Single(p => p.name == legacyBackup);
+            Assert.AreEqual(VRCExpressionParameters.ValueType.Float, legacy.valueType);
+            Assert.AreEqual(0.25f, legacy.defaultValue);
+            Assert.IsTrue(legacy.saved);
+            Assert.IsFalse(legacy.networkSynced);
+            string backup = AssetDatabase.GetAssetPath(prior);
+            StringAssert.Contains("/GeneratedAssets__legacy__", backup);
+            Assert.IsTrue(AssetDatabase.DeleteAsset(Path.GetDirectoryName(backup).Replace('\\', '/')));
         }
 
         [Test, Category("Integration")]
@@ -341,7 +401,7 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(8, asmLayerCount,
                 $"Build_SlotCountEight_PopulatesExpectedGeneratedArtifacts: expected 8 ASMLite_ layers for slotCount=8, got {asmLayerCount}.");
 
-            int expectedFxAsmParams = 1 + (8 * discoveredExpected) + discoveredExpected;
+            int expectedFxAsmParams = 1;
             int asmFxParamCount = CountASMLiteFxParams(generatedCtrl);
             Assert.AreEqual(expectedFxAsmParams, asmFxParamCount,
                 $"Build_SlotCountEight_PopulatesExpectedGeneratedArtifacts: generated FX ASMLite param count mismatch for slotCount=8. expected={expectedFxAsmParams}, got {asmFxParamCount}.");
@@ -442,11 +502,11 @@ namespace ASMLite.Tests.Editor
             var secondSnapshot = ASMLiteGeneratedOutputSnapshot.Capture(_ctx.Comp, secondResult);
 
             AssertUnchangedInputSnapshotMatches(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), firstSnapshot, secondSnapshot);
-            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "ControllerReferencePath", ASMLiteAssetPaths.FXController, secondSnapshot.ControllerReferencePath,
+            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "ControllerReferencePath", GeneratedPath(ASMLiteAssetPaths.FXController), secondSnapshot.ControllerReferencePath,
                 "RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces: repeated Build() must keep the live FullController FX reference pointed at the canonical generated asset path.", ASMLiteAssetPaths.FXController);
-            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "MenuReferencePath", ASMLiteAssetPaths.Menu, secondSnapshot.MenuReferencePath,
+            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "MenuReferencePath", GeneratedPath(ASMLiteAssetPaths.Menu), secondSnapshot.MenuReferencePath,
                 "RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces: repeated Build() must keep the live FullController menu reference pointed at the canonical generated asset path.", ASMLiteAssetPaths.Menu);
-            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "ParameterReferenceAssetPath", ASMLiteAssetPaths.ExprParams, secondSnapshot.ParameterReferenceAssetPath,
+            AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "ParameterReferenceAssetPath", GeneratedPath(ASMLiteAssetPaths.ExprParams), secondSnapshot.ParameterReferenceAssetPath,
                 "RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces: repeated Build() must keep the live FullController parameter reference pointed at the canonical generated asset path.", ASMLiteAssetPaths.ExprParams);
             AssertDeterminismEqual(nameof(RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces), "FxControllerMainObjectName", "ASMLite_FX", secondSnapshot.FxControllerMainObjectName,
                 "RepeatedBuild_IsIdempotentAcrossGeneratedAssetSurfaces: generated FX controller main object name must stay normalized to the filename without the .controller extension to avoid Unity import warnings.", ASMLiteAssetPaths.FXController);
@@ -463,11 +523,11 @@ namespace ASMLite.Tests.Editor
             var secondSnapshot = ASMLiteGeneratedOutputSnapshot.Capture(_ctx.Comp, BuildOrFail(_ctx, "Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs"));
 
             AssertUnchangedInputSnapshotMatches(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), firstSnapshot, secondSnapshot);
-            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "ControllerReferencePath", ASMLiteAssetPaths.FXController, firstSnapshot.ControllerReferencePath,
+            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "ControllerReferencePath", GeneratedPath(ASMLiteAssetPaths.FXController), firstSnapshot.ControllerReferencePath,
                 "Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs: unchanged-input builds must keep FullController controller.objRef wired to the canonical generated FX controller path.", ASMLiteAssetPaths.FXController);
-            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "MenuReferencePath", ASMLiteAssetPaths.Menu, firstSnapshot.MenuReferencePath,
+            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "MenuReferencePath", GeneratedPath(ASMLiteAssetPaths.Menu), firstSnapshot.MenuReferencePath,
                 "Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs: unchanged-input builds must keep FullController menu.objRef wired to the canonical generated menu path.", ASMLiteAssetPaths.Menu);
-            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "ParameterReferenceAssetPath", ASMLiteAssetPaths.ExprParams, firstSnapshot.ParameterReferenceAssetPath,
+            AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "ParameterReferenceAssetPath", GeneratedPath(ASMLiteAssetPaths.ExprParams), firstSnapshot.ParameterReferenceAssetPath,
                 "Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs: unchanged-input builds must keep the resolved FullController parameter reference wired to the canonical generated expression-parameters path.", ASMLiteAssetPaths.ExprParams);
             AssertDeterminismEqual(nameof(Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs), "ParameterReferenceResolvedPath", firstSnapshot.ParameterReferenceResolvedPath, secondSnapshot.ParameterReferenceResolvedPath,
                 "Build_UnchangedInput_KeepsStableGeneratedNamesAndFullControllerRefs: unchanged-input builds must keep the fallback-group-selected parameter reference path stable.");
@@ -514,11 +574,11 @@ namespace ASMLite.Tests.Editor
                 "Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly: changed input should not change which fallback-group parameter path is populated.");
             AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "FxControllerMainObjectName", firstSnapshot.FxControllerMainObjectName, secondSnapshot.FxControllerMainObjectName,
                 "Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly: changed input should not change the canonical generated FX controller main-object name.", ASMLiteAssetPaths.FXController);
-            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "ControllerReferencePath", ASMLiteAssetPaths.FXController, secondSnapshot.ControllerReferencePath,
+            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "ControllerReferencePath", GeneratedPath(ASMLiteAssetPaths.FXController), secondSnapshot.ControllerReferencePath,
                 "Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly: canonical generated FX asset path should remain stable after legitimate schema changes.", ASMLiteAssetPaths.FXController);
-            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "MenuReferencePath", ASMLiteAssetPaths.Menu, secondSnapshot.MenuReferencePath,
+            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "MenuReferencePath", GeneratedPath(ASMLiteAssetPaths.Menu), secondSnapshot.MenuReferencePath,
                 "Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly: canonical generated menu asset path should remain stable after legitimate schema changes.", ASMLiteAssetPaths.Menu);
-            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "ParameterReferenceAssetPath", ASMLiteAssetPaths.ExprParams, secondSnapshot.ParameterReferenceAssetPath,
+            AssertDeterminismEqual(nameof(Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly), "ParameterReferenceAssetPath", GeneratedPath(ASMLiteAssetPaths.ExprParams), secondSnapshot.ParameterReferenceAssetPath,
                 "Build_ChangedInput_ProducesExpectedSnapshotDeltaOnly: canonical generated parameter asset path should remain stable after legitimate schema changes.", ASMLiteAssetPaths.ExprParams);
         }
 
@@ -540,7 +600,7 @@ namespace ASMLite.Tests.Editor
             var generatedCtrl = LoadGeneratedFxController();
             var generatedExpr = LoadGeneratedExprParams();
 
-            int expectedFxAsmParams = 1 + (_ctx.Comp.slotCount * buildResult) + buildResult;
+            int expectedFxAsmParams = 1;
             int expectedExprAsmParams = ExpectedGeneratedExprAsmParamCount(_ctx.Comp.slotCount, buildResult);
 
             Assert.AreEqual(expectedFxAsmParams, CountASMLiteFxParams(generatedCtrl),
@@ -585,13 +645,13 @@ namespace ASMLite.Tests.Editor
             var firstExcludedCtrl = LoadGeneratedFxController();
             int firstExcludedLayers = CountASMLiteLayers(firstExcludedCtrl);
             int firstExcludedFxParamCount = CountASMLiteFxParams(firstExcludedCtrl);
-            string exprFirstExcluded = ASMLiteGeneratedOutputSnapshot.ReadPackageAssetText(ASMLiteAssetPaths.ExprParams);
+            string exprFirstExcluded = ASMLiteGeneratedOutputSnapshot.ReadPackageAssetText(AssetDatabase.GetAssetPath(LoadGeneratedExprParams()));
 
             int secondExcludedResult = BuildOrFail(_ctx, "RepeatedBuild_AfterEnablingExclusions_IsDeterministicAndRemovesLegacyExcludedBackups");
             Assert.AreEqual(firstExcludedResult, secondExcludedResult,
                 "RepeatedBuild_AfterEnablingExclusions_IsDeterministicAndRemovesLegacyExcludedBackups: repeated exclusion-enabled builds should keep Build() return deterministic.");
 
-            string exprSecondExcluded = ASMLiteGeneratedOutputSnapshot.ReadPackageAssetText(ASMLiteAssetPaths.ExprParams);
+            string exprSecondExcluded = ASMLiteGeneratedOutputSnapshot.ReadPackageAssetText(AssetDatabase.GetAssetPath(LoadGeneratedExprParams()));
             Assert.AreEqual(exprFirstExcluded, exprSecondExcluded,
                 "RepeatedBuild_AfterEnablingExclusions_IsDeterministicAndRemovesLegacyExcludedBackups: expression output should be text-idempotent across repeated exclusion-enabled builds.");
 
@@ -614,13 +674,22 @@ namespace ASMLite.Tests.Editor
             _ctx.Comp.slotCount = 3;
             AddParam(_ctx, "BuildFullControllerSchema_User", VRCExpressionParameters.ValueType.Int, 1f);
 
+            Assert.AreEqual(1, ASMLiteBuilder.Build(_ctx.Comp));
+            var fx = LoadGeneratedFxController();
+            var menu = LoadGeneratedRootMenu();
+            var parameters = LoadGeneratedExprParams();
+            string fxPath = AssetDatabase.GetAssetPath(fx);
+            UnityEngine.Object.DestroyImmediate(ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject));
             var vf = _ctx.Comp.gameObject.AddComponent<VF.Model.VRCFury>();
             vf.content = new VF.Model.Feature.BrokenFullController
             {
-                controllers = new[] { new VF.Model.Feature.ControllerEntry() },
-                menus = new[] { new VF.Model.Feature.MenuEntryWithoutPrefix() },
-                prms = new[] { new VF.Model.Feature.ParameterEntry() },
-                globalParams = new[] { string.Empty },
+                controllers = new[] { new VF.Model.Feature.ControllerEntry { controller = new VF.Model.Feature.ObjectRef { objRef = fx }, type = 5 } },
+                menus = new[] { new VF.Model.Feature.MenuEntryWithoutPrefix { menu = new VF.Model.Feature.ObjectRef { objRef = menu } } },
+                prms = new[] { new VF.Model.Feature.ParameterEntry { parameters = new VF.Model.Feature.ObjectRef { objRef = parameters } } },
+                controller = new VF.Model.Feature.ObjectRef { objRef = fx },
+                menu = new VF.Model.Feature.ObjectRef { objRef = menu },
+                parameters = new VF.Model.Feature.ObjectRef { objRef = parameters },
+                globalParams = new[] { "*" },
             };
 
             LogAssert.Expect(LogType.Error,
@@ -648,6 +717,8 @@ namespace ASMLite.Tests.Editor
                 "Build_FullControllerSchemaDrift_ReturnsMinusOne_AndExposesBuildDiagnosticWithNestedDriftDiagnostic: missing FullController prefix path must be preserved as nested DRIFT-203.");
             Assert.AreEqual(ASMLiteDriftProbe.MenuPrefixPath, inner.ContextPath,
                 "Build_FullControllerSchemaDrift_ReturnsMinusOne_AndExposesBuildDiagnosticWithNestedDriftDiagnostic: nested DRIFT diagnostics should expose the exact failing schema path.");
+            Assert.AreEqual(fxPath, AssetDatabase.GetAssetPath(LoadGeneratedFxController()),
+                "Schema rejection must leave the previous owned controller selected.");
         }
 
     }

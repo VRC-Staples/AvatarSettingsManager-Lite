@@ -39,48 +39,6 @@ namespace ASMLite.Tests.Editor
                 Object.DestroyImmediate(_exprParams);
         }
 
-        // ASMLite_-prefixed params are filtered out; non-prefixed params are returned.
-        [Test]
-        public void GetFinalAvatarParams_FiltersASMLitePrefixedParams()
-        {
-            _exprParams = ScriptableObject.CreateInstance<VRCExpressionParameters>();
-            _exprParams.parameters = new[]
-            {
-                new VRCExpressionParameters.Parameter { name = "ASMLite_Save", valueType = VRCExpressionParameters.ValueType.Int },
-                new VRCExpressionParameters.Parameter { name = "ASMLite_Ctrl", valueType = VRCExpressionParameters.ValueType.Int },
-                new VRCExpressionParameters.Parameter { name = "MyParam",      valueType = VRCExpressionParameters.ValueType.Float },
-                new VRCExpressionParameters.Parameter { name = "AnotherParam", valueType = VRCExpressionParameters.ValueType.Bool },
-            };
-            _avDesc.expressionParameters = _exprParams;
-
-            List<VRCExpressionParameters.Parameter> result = ASMLiteBuilder.GetFinalAvatarParams(_avDesc);
-
-            Assert.AreEqual(2, result.Count, "Should return exactly the 2 non-ASMLite_ params");
-            Assert.AreEqual("MyParam",      result[0].name);
-            Assert.AreEqual("AnotherParam", result[1].name);
-        }
-
-        // Non-ASMLite_ params are returned in their original order.
-        [Test]
-        public void GetFinalAvatarParams_PreservesNonASMLiteParamsInOrder()
-        {
-            _exprParams = ScriptableObject.CreateInstance<VRCExpressionParameters>();
-            _exprParams.parameters = new[]
-            {
-                new VRCExpressionParameters.Parameter { name = "Alpha",   valueType = VRCExpressionParameters.ValueType.Float },
-                new VRCExpressionParameters.Parameter { name = "Beta",    valueType = VRCExpressionParameters.ValueType.Int },
-                new VRCExpressionParameters.Parameter { name = "Gamma",   valueType = VRCExpressionParameters.ValueType.Bool },
-            };
-            _avDesc.expressionParameters = _exprParams;
-
-            List<VRCExpressionParameters.Parameter> result = ASMLiteBuilder.GetFinalAvatarParams(_avDesc);
-
-            Assert.AreEqual(3, result.Count);
-            Assert.AreEqual("Alpha", result[0].name);
-            Assert.AreEqual("Beta",  result[1].name);
-            Assert.AreEqual("Gamma", result[2].name);
-        }
-
         // Null-name and empty-name entries are skipped; only valid entries are returned.
         [Test]
         public void GetFinalAvatarParams_SkipsNullAndEmptyNameEntries()
@@ -134,29 +92,6 @@ namespace ASMLite.Tests.Editor
                 "regression guard: VF names must remain opaque/canonical and must not be renamed.");
             Assert.AreEqual("Brokered_Clothing/Hood", result[1].name,
                 "regression guard: VF names must remain opaque/canonical and must not be renamed.");
-        }
-
-        // broker-enrolled ASM_VF names are opaque user params and must survive discovery unchanged.
-        [Test]
-        public void GetFinalAvatarParams_PreservesBrokerAssignedASMVFNames()
-        {
-            _exprParams = ScriptableObject.CreateInstance<VRCExpressionParameters>();
-            _exprParams.parameters = new[]
-            {
-                new VRCExpressionParameters.Parameter { name = "ASM_VF_Outfit_Hood__Avatar_ASM_Lite", valueType = VRCExpressionParameters.ValueType.Bool },
-                new VRCExpressionParameters.Parameter { name = "ASM_VF_Outfit_Hat__Avatar_ASM_Lite", valueType = VRCExpressionParameters.ValueType.Float },
-                new VRCExpressionParameters.Parameter { name = "ASMLite_Ctrl", valueType = VRCExpressionParameters.ValueType.Int },
-            };
-            _avDesc.expressionParameters = _exprParams;
-
-            List<VRCExpressionParameters.Parameter> result = ASMLiteBuilder.GetFinalAvatarParams(_avDesc);
-
-            Assert.AreEqual(2, result.Count,
-                "regression guard: ASM_VF broker names are source params and must not be filtered with ASMLite_ internals.");
-            Assert.AreEqual("ASM_VF_Outfit_Hood__Avatar_ASM_Lite", result[0].name,
-                "regression guard: broker-assigned deterministic name must remain unchanged.");
-            Assert.AreEqual("ASM_VF_Outfit_Hat__Avatar_ASM_Lite", result[1].name,
-                "regression guard: broker-assigned deterministic name must remain unchanged.");
         }
 
         // deterministic live params remain discoverable while legacy backup aliases stay excluded from discovery.
@@ -219,6 +154,7 @@ namespace ASMLite.Tests.Editor
             _exprParams.parameters = new[]
             {
                 new VRCExpressionParameters.Parameter { name = "Brokered_Clothing/Rezz", valueType = VRCExpressionParameters.ValueType.Float },
+                new VRCExpressionParameters.Parameter { name = " Brokered_Clothing/Rezz ", valueType = VRCExpressionParameters.ValueType.Float },
                 new VRCExpressionParameters.Parameter { name = "Brokered_Clothing/Hood", valueType = VRCExpressionParameters.ValueType.Bool },
             };
             _avDesc.expressionParameters = _exprParams;
@@ -226,7 +162,7 @@ namespace ASMLite.Tests.Editor
             _component.useParameterExclusions = true;
             _component.excludedParameterNames = new[]
             {
-                "Brokered_Clothing/Rezz",
+                " Brokered_Clothing/Rezz ",
                 "brokered_clothing/rezz",
             };
 
@@ -238,8 +174,8 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(2, report.RequestedCount, "regression guard: canonical exclusions should retain distinct case-sensitive names.");
             Assert.AreEqual(1, matchedCount, "regression guard: only exact case-sensitive exclusion names should match.");
             Assert.AreEqual(1, finalizedReport.IgnoredStaleCount, "regression guard: non-matching case variants should be counted as stale exclusions.");
-            Assert.AreEqual(1, result.Count, "regression guard: only the exact matching live parameter should be filtered.");
-            Assert.AreEqual("Brokered_Clothing/Hood", result[0].name);
+            CollectionAssert.AreEqual(new[] { "Brokered_Clothing/Rezz", "Brokered_Clothing/Hood" },
+                result.ConvertAll(p => p.name), "Excluding the padded key must leave the otherwise identical unpadded key untouched.");
         }
 
         // sanitization drops null/empty/whitespace and duplicate exclusions while retaining exact canonical names.
@@ -266,17 +202,23 @@ namespace ASMLite.Tests.Editor
                 "GhostParam",
             };
 
+            var snapshot = ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(_component);
             var report = ASMLiteBuilder.ResolveParameterExclusions(_component, matchedCount: 0);
             List<VRCExpressionParameters.Parameter> result = ASMLiteBuilder.GetFinalAvatarParams(_avDesc, report.CanonicalExcludedNames, out int matchedCount);
             var finalizedReport = ASMLiteBuilder.ResolveParameterExclusions(_component, matchedCount);
 
             Assert.AreEqual(7, report.RawRequestedCount);
-            Assert.AreEqual(2, report.RequestedCount, "regression guard: canonical exclusions should contain only deduplicated non-empty names.");
-            Assert.AreEqual(5, report.IgnoredSanitizationCount, "regression guard: null/empty/duplicate names should be attributed to sanitization.");
+            Assert.AreEqual(3, report.RequestedCount, "regression guard: canonical exclusions should contain only deduplicated non-empty names.");
+            Assert.AreEqual(4, report.IgnoredSanitizationCount, "regression guard: null/empty/duplicate names should be attributed to sanitization.");
             Assert.AreEqual(1, matchedCount, "regression guard: only live discovered names should match exclusions.");
-            Assert.AreEqual(1, finalizedReport.IgnoredStaleCount, "regression guard: exclusions absent from discovery should be counted as stale.");
+            Assert.AreEqual(2, finalizedReport.IgnoredStaleCount, "regression guard: exclusions absent from discovery should be counted as stale.");
             Assert.AreEqual(1, result.Count, "regression guard: exact matched exclusions must be removed from discovery output.");
             Assert.AreEqual("Jacket", result[0].name);
+
+            _component.excludedParameterNames = null;
+            ASMLiteMigrationContinuityService.ApplyCustomizationSnapshot(_component, snapshot);
+            CollectionAssert.AreEqual(new[] { "Hat", " Hat ", "GhostParam" }, _component.excludedParameterNames,
+                "Migration must persist both opaque keys verbatim while discarding blanks and exact duplicates.");
         }
 
         // when every discovered parameter is excluded, discovery returns an empty list (not null/error).

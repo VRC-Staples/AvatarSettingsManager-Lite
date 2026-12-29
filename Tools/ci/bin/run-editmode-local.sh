@@ -21,6 +21,7 @@ EDITMODE_LOG_PATH=""
 EDITMODE_RESULTS_PATH=""
 VISIBLE_EDITOR_SMOKE_RESULTS_PATH=""
 RUN_COVERAGE_DIR=""
+UNITY_RUN_DIR=""
 
 RUN_TIMEOUT_SECONDS="${RUN_TIMEOUT_SECONDS:-2700}"
 RUN_LOCK_DIR="${RUN_LOCK_DIR:-/tmp/asmlite-editmode-local.lock}"
@@ -999,7 +1000,7 @@ run_local_batch_suite_mode() {
   rm -rf "${PROJECT_PATH}/Temp"
 
   : "${ASMLITE_BATCH_RESULTS_DIR:=${ARTIFACTS_DIR}}"
-  : "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH:=${EDITMODE_RESULTS_PATH}}"
+  ASMLITE_BATCH_CANONICAL_RESULTS_PATH="${UNITY_RUN_DIR}/results.xml"
   : "${ASMLITE_BATCH_RUNS_JSON_PATH:=}"
   : "${ASMLITE_BATCH_OVERLAY_STATE_PATH:=}"
   : "${ASMLITE_BATCH_STEP_DELAY_SECONDS:=}"
@@ -1011,7 +1012,7 @@ run_local_batch_suite_mode() {
 
   mkdir -p "${ASMLITE_BATCH_RESULTS_DIR}"
 
-  log_path="$(unity_path_arg "${EDITMODE_LOG_PATH}")"
+  log_path="$(unity_path_arg "${UNITY_RUN_DIR}/unity.log")"
   project_path="$(unity_path_arg "${PROJECT_PATH}")"
 
   unity_cmd=(
@@ -1115,8 +1116,8 @@ run_local_visible_suite_mode() {
     test_filter_args=(-testFilter "${EDITMODE_TEST_FILTER}")
   fi
 
-  log_path="$(unity_path_arg "${EDITMODE_LOG_PATH}")"
-  results_path="$(unity_path_arg "${EDITMODE_RESULTS_PATH}")"
+  log_path="$(unity_path_arg "${UNITY_RUN_DIR}/unity.log")"
+  results_path="$(unity_path_arg "${UNITY_RUN_DIR}/results.xml")"
   coverage_path="$(unity_path_arg "${RUN_COVERAGE_DIR}")"
   project_path="$(unity_path_arg "${PROJECT_PATH}")"
 
@@ -1179,8 +1180,8 @@ run_local_mode() {
     test_filter_args=(-testFilter "${EDITMODE_TEST_FILTER}")
   fi
 
-  log_path="$(unity_path_arg "${EDITMODE_LOG_PATH}")"
-  results_path="$(unity_path_arg "${EDITMODE_RESULTS_PATH}")"
+  log_path="$(unity_path_arg "${UNITY_RUN_DIR}/unity.log")"
+  results_path="$(unity_path_arg "${UNITY_RUN_DIR}/results.xml")"
   coverage_path="$(unity_path_arg "${RUN_COVERAGE_DIR}")"
   project_path="$(unity_path_arg "${PROJECT_PATH}")"
 
@@ -1212,7 +1213,6 @@ run_docker_mode() {
   local docker_project_path
   local docker_batch_runs_json_path=""
   local docker_batch_results_dir=""
-  local docker_batch_canonical_results_path=""
 
   if ! command -v docker >/dev/null 2>&1; then
     echo "error: docker not found in PATH." >&2
@@ -1226,9 +1226,6 @@ run_docker_mode() {
   UNITY_IMAGE="unityci/editor:ubuntu-${UNITY_VERSION}-linux-il2cpp-3"
   printf 'Using Unity image %q\n' "${UNITY_IMAGE}"
 
-  EDITMODE_LOG_PATH="${ARTIFACTS_DIR}/editmode.log"
-  EDITMODE_RESULTS_PATH="${ARTIFACTS_DIR}/editmode-results.xml"
-
   docker_project_path="$(to_docker_workspace_path "${PROJECT_PATH}")"
 
   if [[ -n "${ASMLITE_BATCH_RUNS_JSON_PATH:-}" ]]; then
@@ -1240,11 +1237,6 @@ run_docker_mode() {
     docker_batch_results_dir="$(to_docker_workspace_path "${ASMLITE_BATCH_RESULTS_DIR}")"
   fi
 
-  if [[ -n "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH:-}" ]]; then
-    ASMLITE_BATCH_CANONICAL_RESULTS_PATH="$(resolve_repo_relative_path "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH}")"
-    docker_batch_canonical_results_path="$(to_docker_workspace_path "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH}")"
-  fi
-
   RUNNER_SCRIPT="$(mktemp "${ARTIFACTS_DIR}/unity-runner.XXXXXX.sh")"
 
   cat > "${RUNNER_SCRIPT}" <<'RUNNER'
@@ -1253,8 +1245,8 @@ export HOME="${HOME:-/root}"
 WORKSPACE_REPO_ROOT="/github/workspace/${REPO_DIR_NAME}"
 mkdir -p "$HOME/.cache/unity3d" "${WORKSPACE_REPO_ROOT}/artifacts" "${WORKSPACE_REPO_ROOT}/CodeCoverage"
 
-EDITMODE_LOG_PATH="${WORKSPACE_REPO_ROOT}/artifacts/editmode.log"
-EDITMODE_RESULTS_PATH="${WORKSPACE_REPO_ROOT}/artifacts/editmode-results.xml"
+EDITMODE_LOG_PATH="${UNITY_RUN_DIR}/unity.log"
+EDITMODE_RESULTS_PATH="${UNITY_RUN_DIR}/results.xml"
 RUN_COVERAGE_DIR="${WORKSPACE_REPO_ROOT}/CodeCoverage"
 mkdir -p "${RUN_COVERAGE_DIR}"
 
@@ -1335,7 +1327,6 @@ if [[ -n "${EDITMODE_TEST_FILTER:-}" ]]; then
   "${unity_cmd[@]}"
 else
   : "${ASMLITE_BATCH_RESULTS_DIR:=${WORKSPACE_REPO_ROOT}/artifacts}"
-  : "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH:=${WORKSPACE_REPO_ROOT}/artifacts/editmode-results.xml}"
 
   mkdir -p "${ASMLITE_BATCH_RESULTS_DIR}"
 
@@ -1348,7 +1339,7 @@ else
     -coverageResultsPath "${RUN_COVERAGE_DIR}"
     -executeMethod ASMLite.Tests.Editor.ASMLiteBatchTestRunner.RunFromCommandLine
     -asmliteBatchResultsDir "${ASMLITE_BATCH_RESULTS_DIR}"
-    -asmliteBatchCanonicalResultsPath "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH}"
+    -asmliteBatchCanonicalResultsPath "${EDITMODE_RESULTS_PATH}"
     "${unity_extra_args[@]}"
     "${coverage_args[@]}"
   )
@@ -1375,7 +1366,7 @@ RUNNER
     --env ASMLITE_BATCH_RUNS_JSON="${ASMLITE_BATCH_RUNS_JSON:-}" \
     --env ASMLITE_BATCH_RUNS_JSON_PATH="${docker_batch_runs_json_path}" \
     --env ASMLITE_BATCH_RESULTS_DIR="${docker_batch_results_dir}" \
-    --env ASMLITE_BATCH_CANONICAL_RESULTS_PATH="${docker_batch_canonical_results_path}" \
+    --env UNITY_RUN_DIR="$(to_docker_workspace_path "${UNITY_RUN_DIR}")" \
     --env DOCKER_PROJECT_PATH="${docker_project_path}" \
     --env REPO_DIR_NAME="${REPO_DIR_NAME}" \
     "${DOCKER_CPU_ARGS[@]}" \
@@ -1401,46 +1392,24 @@ verify_editmode_results_exit() {
   set +e
   "${python_bin}" "${VERIFY_RESULTS_SCRIPT}" \
     --unity-exit-code "${unity_exit_code}" \
-    --results "${EDITMODE_RESULTS_PATH}" \
-    --log "${EDITMODE_LOG_PATH}"
+    --run-dir "${UNITY_RUN_DIR}" \
+    --publish-results "${EDITMODE_RESULTS_PATH}" \
+    --publish-log "${EDITMODE_LOG_PATH}"
   verifier_exit=$?
   set -e
   return "${verifier_exit}"
 }
 
-print_artifact_summary() {
+print_visible_smoke_summary() {
   if [[ -f "${EDITMODE_LOG_PATH}" ]]; then
     echo "done: ${EDITMODE_LOG_PATH#"${REPO_ROOT}/"}"
   fi
-
-  if [[ "${EDITMODE_RUNNER_MODE}" == "local" && "${EDITMODE_LOCAL_EXECUTION_STYLE}" == "visible_smoke" ]]; then
-    if [[ -f "${VISIBLE_EDITOR_SMOKE_RESULTS_PATH}" ]]; then
-      echo "done: ${VISIBLE_EDITOR_SMOKE_RESULTS_PATH#"${REPO_ROOT}/"}"
-    elif [[ -f "${ARTIFACTS_DIR}/visible-editor-smoke.xml" ]]; then
-      echo "done: artifacts/visible-editor-smoke.xml"
-    else
-      echo "warn: visible smoke results are not available yet; this is expected until the user accepts and closes the visible smoke run." >&2
-    fi
-
-    return 0
-  fi
-
-  if [[ -f "${EDITMODE_RESULTS_PATH}" ]]; then
-    echo "done: ${EDITMODE_RESULTS_PATH#"${REPO_ROOT}/"}"
+  if [[ -f "${VISIBLE_EDITOR_SMOKE_RESULTS_PATH}" ]]; then
+    echo "done: ${VISIBLE_EDITOR_SMOKE_RESULTS_PATH#"${REPO_ROOT}/"}"
+  elif [[ -f "${ARTIFACTS_DIR}/visible-editor-smoke.xml" ]]; then
+    echo "done: artifacts/visible-editor-smoke.xml"
   else
-    echo "warn: ${EDITMODE_RESULTS_PATH#"${REPO_ROOT}/"} was not created" >&2
-  fi
-
-  if [[ -f "${ARTIFACTS_DIR}/editmode-core-results.xml" ]]; then
-    echo "done: artifacts/editmode-core-results.xml"
-  fi
-
-  if [[ -f "${ARTIFACTS_DIR}/editmode-integration-results.xml" ]]; then
-    echo "done: artifacts/editmode-integration-results.xml"
-  fi
-
-  if [[ -f "${ARTIFACTS_DIR}/asmlite-generation-wiring-summary.json" ]]; then
-    echo "done: artifacts/asmlite-generation-wiring-summary.json"
+    echo "warn: visible smoke results are not available yet; this is expected until the user accepts and closes the visible smoke run." >&2
   fi
 }
 
@@ -1474,6 +1443,22 @@ mkdir -p "${RUN_COVERAGE_DIR}"
 acquire_run_lock
 trap cleanup EXIT INT TERM HUP
 
+if [[ "${EDITMODE_LOCAL_EXECUTION_STYLE}" != "visible_smoke" ]]; then
+  if [[ "${EDITMODE_RUNNER_MODE}" == "docker" ]]; then
+    EDITMODE_LOG_PATH="${ARTIFACTS_DIR}/editmode.log"
+    EDITMODE_RESULTS_PATH="${ARTIFACTS_DIR}/editmode-results.xml"
+  fi
+  if [[ -n "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH:-}" ]] &&
+     { [[ -z "${EDITMODE_TEST_FILTER}" ]] ||
+       [[ "${EDITMODE_RUNNER_MODE}" == "local" && -n "${ASMLITE_BATCH_RUNS_JSON_PATH:-}${ASMLITE_BATCH_RUNS_JSON:-}" ]]; }; then
+    EDITMODE_RESULTS_PATH="$(resolve_repo_relative_path "${ASMLITE_BATCH_CANONICAL_RESULTS_PATH}")"
+    if [[ "${EDITMODE_RUNNER_MODE}" == "docker" && "${EDITMODE_RESULTS_PATH}" == /github/workspace/* ]]; then
+      EDITMODE_RESULTS_PATH="${WORKSPACE_ROOT}/${EDITMODE_RESULTS_PATH#/github/workspace/}"
+    fi
+  fi
+  UNITY_RUN_DIR="$(mktemp -d "${ARTIFACTS_DIR}/unity-run.XXXXXXXX")"
+fi
+
 run_exit=0
 verify_exit=0
 case "${EDITMODE_RUNNER_MODE}" in
@@ -1495,5 +1480,7 @@ fi
 
 verify_editmode_results_exit "${run_exit}" || verify_exit=$?
 
-print_artifact_summary
+if [[ "${EDITMODE_LOCAL_EXECUTION_STYLE}" == "visible_smoke" ]]; then
+  print_visible_smoke_summary
+fi
 exit "${verify_exit}"

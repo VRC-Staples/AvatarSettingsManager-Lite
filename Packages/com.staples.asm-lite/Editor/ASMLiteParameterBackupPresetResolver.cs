@@ -82,27 +82,51 @@ namespace ASMLite.Editor
             excludedParameterNames = Array.Empty<string>();
             errorMessage = string.Empty;
 
-            var visibleByNormalizedName = BuildVisibleNameLookup(visibleParameterOptions, out errorMessage);
-            if (!string.IsNullOrEmpty(errorMessage))
-                return false;
-
-            var requestedNames = NormalizeVisibleNamesPreservingOrder(exactVisibleNames);
-            if (requestedNames.Length == 0)
+            if (exactVisibleNames == null)
                 return true;
 
-            var missing = requestedNames
-                .Where(name => !visibleByNormalizedName.ContainsKey(name))
-                .OrderBy(name => name, StringComparer.Ordinal)
-                .ToArray();
-            if (missing.Length > 0)
+            var visible = new HashSet<string>(
+                visibleParameterOptions ?? Array.Empty<string>(), StringComparer.Ordinal);
+            visible.RemoveWhere(string.IsNullOrWhiteSpace);
+
+            // Exact identity wins. Normalize only for legacy input that isn't a visible key.
+            Dictionary<string, string> friendlyNames = null;
+            var resolved = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var missing = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (string requested in exactVisibleNames)
+            {
+                if (string.IsNullOrWhiteSpace(requested))
+                    continue;
+
+                string parameterName = requested;
+                if (!visible.Contains(requested))
+                {
+                    friendlyNames ??= BuildFriendlyNameLookup(visible);
+                    if (!friendlyNames.TryGetValue(NormalizeFriendlyName(requested), out parameterName))
+                    {
+                        missing.Add(requested);
+                        continue;
+                    }
+
+                    if (parameterName == null)
+                    {
+                        errorMessage = $"Unable to resolve {sourceLabel}; ambiguous visible parameter backup option '{requested}'. Use an exact visible name.";
+                        return false;
+                    }
+                }
+
+                if (seen.Add(parameterName))
+                    resolved.Add(parameterName);
+            }
+
+            if (missing.Count > 0)
             {
                 errorMessage = $"Unable to resolve {sourceLabel}; missing visible parameter backup option(s): {string.Join(", ", missing)}.";
                 return false;
             }
 
-            excludedParameterNames = requestedNames
-                .Select(name => visibleByNormalizedName[name])
-                .ToArray();
+            excludedParameterNames = resolved.Count == 0 ? Array.Empty<string>() : resolved.ToArray();
             return true;
         }
 
@@ -126,53 +150,30 @@ namespace ASMLite.Editor
             excludedParameterNames = Array.Empty<string>();
             errorMessage = string.Empty;
 
-            string[] visibleNames = NormalizeVisibleNames(visibleParameterOptions);
+            string[] visibleNames = SortVisibleNames(visibleParameterOptions);
             if (visibleNames.Length < requiredCount)
             {
                 errorMessage = $"Unable to resolve {sourceLabel}; requires at least {requiredCount} visible parameter backup option(s), but found {visibleNames.Length}.";
                 return false;
             }
 
-            excludedParameterNames = visibleNames
-                .Take(requiredCount)
-                .OrderBy(name => name, StringComparer.Ordinal)
-                .ToArray();
+            excludedParameterNames = visibleNames.Take(requiredCount).ToArray();
             return true;
         }
 
-        internal static string[] NormalizeVisibleNames(IEnumerable<string> names)
+        internal static string[] SortVisibleNames(IEnumerable<string> names)
         {
             if (names == null)
                 return Array.Empty<string>();
 
             return names
-                .Select(NormalizeVisibleName)
-                .Where(name => !string.IsNullOrEmpty(name))
+                .Where(name => !string.IsNullOrWhiteSpace(name))
                 .Distinct(StringComparer.Ordinal)
                 .OrderBy(name => name, StringComparer.Ordinal)
                 .ToArray();
         }
 
-        private static string[] NormalizeVisibleNamesPreservingOrder(IEnumerable<string> names)
-        {
-            if (names == null)
-                return Array.Empty<string>();
-
-            var normalizedNames = new List<string>();
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var name in names)
-            {
-                string normalized = NormalizeVisibleName(name);
-                if (string.IsNullOrEmpty(normalized) || !seen.Add(normalized))
-                    continue;
-
-                normalizedNames.Add(normalized);
-            }
-
-            return normalizedNames.Count == 0 ? Array.Empty<string>() : normalizedNames.ToArray();
-        }
-
-        internal static string NormalizeVisibleName(string name)
+        private static string NormalizeFriendlyName(string name)
         {
             if (string.IsNullOrWhiteSpace(name))
                 return string.Empty;
@@ -192,34 +193,14 @@ namespace ASMLite.Editor
                 : string.Join("/", segments);
         }
 
-        private static Dictionary<string, string> BuildVisibleNameLookup(
-            IEnumerable<string> visibleParameterOptions,
-            out string errorMessage)
+        private static Dictionary<string, string> BuildFriendlyNameLookup(HashSet<string> visibleNames)
         {
-            errorMessage = string.Empty;
             var lookup = new Dictionary<string, string>(StringComparer.Ordinal);
-            if (visibleParameterOptions == null)
-                return lookup;
-
-            foreach (var visibleOption in visibleParameterOptions)
+            foreach (string name in visibleNames)
             {
-                string normalized = NormalizeVisibleName(visibleOption);
-                if (string.IsNullOrEmpty(normalized))
-                    continue;
-
-                if (lookup.TryGetValue(normalized, out var existing))
-                {
-                    string normalizedExisting = NormalizeVisibleName(existing);
-                    if (!string.Equals(normalizedExisting, normalized, StringComparison.Ordinal))
-                    {
-                        errorMessage = $"Visible parameter backup options contain ambiguous normalized name '{normalized}'.";
-                        return lookup;
-                    }
-
-                    continue;
-                }
-
-                lookup.Add(normalized, normalized);
+                string friendly = NormalizeFriendlyName(name);
+                if (friendly.Length > 0 && !lookup.TryAdd(friendly, name))
+                    lookup[friendly] = null; // Multiple distinct keys share this friendly spelling.
             }
 
             return lookup;

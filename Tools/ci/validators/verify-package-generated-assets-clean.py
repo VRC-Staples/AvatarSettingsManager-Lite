@@ -16,13 +16,10 @@ PROTECTED_PATHS = (
     "Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab.meta",
 )
 
-RECOVERY_COMMANDS = (
-    "git restore -- Packages/com.staples.asm-lite/GeneratedAssets "
-    "Packages/com.staples.asm-lite/GeneratedAssets.meta "
-    "Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab "
-    "Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab.meta\n"
-    "python3 /opt/data/skills/software-development/testing/scripts/"
-    "asm-lite-refresh-unity-test-project.py"
+RECOVERY_HINT = (
+    "Review the listed changes before you restore any files. Preserve unrelated work.\n"
+    "After authorized recovery, rerun the package asset check from the repository root:\n"
+    "python Tools/ci/validators/verify-package-generated-assets-clean.py"
 )
 
 
@@ -83,7 +80,7 @@ def main() -> int:
         print(f"  {porcelain_path(line)}", file=sys.stderr)
     print("", file=sys.stderr)
     print("Recovery:", file=sys.stderr)
-    print(RECOVERY_COMMANDS, file=sys.stderr)
+    print(RECOVERY_HINT, file=sys.stderr)
     return 1
 
 

@@ -77,6 +77,7 @@ namespace ASMLite.Editor
         internal bool UseCustomInstallPath { get; set; }
         internal string CustomInstallPath { get; set; } = string.Empty;
         internal bool UseParameterExclusions { get; set; }
+        internal bool IncludeGoGoLocoEmoteParameters { get; set; }
 
         internal string[] ExcludedParameterNames
         {
@@ -133,6 +134,7 @@ namespace ASMLite.Editor
             UseCustomInstallPath = snapshot.UseCustomInstallPath;
             CustomInstallPath = snapshot.CustomInstallPath;
             UseParameterExclusions = snapshot.UseParameterExclusions;
+            IncludeGoGoLocoEmoteParameters = snapshot.IncludeGoGoLocoEmoteParameters;
             ExcludedParameterNames = snapshot.ExcludedParameterNames;
             UseVendorizedGeneratedAssets = snapshot.UseVendorizedGeneratedAssets;
             VendorizedGeneratedAssetsPath = snapshot.VendorizedGeneratedAssetsPath;
@@ -164,6 +166,7 @@ namespace ASMLite.Editor
                 CustomInstallPath,
                 UseParameterExclusions,
                 ExcludedParameterNames,
+                IncludeGoGoLocoEmoteParameters,
                 UseVendorizedGeneratedAssets,
                 VendorizedGeneratedAssetsPath);
         }
@@ -252,7 +255,7 @@ namespace ASMLite.Editor
         internal void SetParameterExclusions(bool useParameterExclusions, IEnumerable<string> excludedParameterNames)
         {
             UseParameterExclusions = useParameterExclusions;
-            ExcludedParameterNames = useParameterExclusions ? excludedParameterNames?.ToArray() : Array.Empty<string>();
+            _excludedParameterNames = useParameterExclusions ? SanitizeExcludedParameterNames(excludedParameterNames) : Array.Empty<string>();
         }
 
         internal void SetCustomIconsEnabled(bool enabled)
@@ -362,6 +365,7 @@ namespace ASMLite.Editor
                 && left.UseCustomInstallPath == right.UseCustomInstallPath
                 && string.Equals(left.CustomInstallPath, right.CustomInstallPath, StringComparison.Ordinal)
                 && left.UseParameterExclusions == right.UseParameterExclusions
+                && left.IncludeGoGoLocoEmoteParameters == right.IncludeGoGoLocoEmoteParameters
                 && StringArraysEqual(left.ExcludedParameterNames, right.ExcludedParameterNames)
                 && left.UseVendorizedGeneratedAssets == right.UseVendorizedGeneratedAssets
                 && string.Equals(left.VendorizedGeneratedAssetsPath, right.VendorizedGeneratedAssetsPath, StringComparison.Ordinal);
@@ -393,25 +397,9 @@ namespace ASMLite.Editor
             return resized;
         }
 
-        private static Texture2D[] CloneTextures(Texture2D[] source)
-        {
-            if (source == null || source.Length == 0)
-                return Array.Empty<Texture2D>();
+        private static Texture2D[] CloneTextures(Texture2D[] source) => source?.ToArray() ?? Array.Empty<Texture2D>();
 
-            var clone = new Texture2D[source.Length];
-            Array.Copy(source, clone, source.Length);
-            return clone;
-        }
-
-        private static string[] CloneStrings(string[] source)
-        {
-            if (source == null || source.Length == 0)
-                return Array.Empty<string>();
-
-            var clone = new string[source.Length];
-            Array.Copy(source, clone, source.Length);
-            return clone;
-        }
+        private static string[] CloneStrings(string[] source) => source?.ToArray() ?? Array.Empty<string>();
 
         private static string NormalizeOptionalString(string value)
         {
@@ -463,20 +451,18 @@ namespace ASMLite.Editor
             return normalized;
         }
 
-        private static string[] SanitizeExcludedParameterNames(string[] names)
+        internal static string[] SanitizeExcludedParameterNames(IEnumerable<string> names)
         {
-            if (names == null || names.Length == 0)
+            if (names == null)
                 return Array.Empty<string>();
 
-            var sanitized = new List<string>(names.Length);
             var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < names.Length; i++)
+            var sanitized = new List<string>();
+            foreach (var name in names)
             {
-                string candidate = ASMLiteParameterBackupPresetResolver.NormalizeVisibleName(names[i]);
-                if (string.IsNullOrEmpty(candidate) || !seen.Add(candidate))
-                    continue;
-
-                sanitized.Add(candidate);
+                // Resolved parameter names are opaque keys, not labels or paths.
+                if (!string.IsNullOrWhiteSpace(name) && seen.Add(name))
+                    sanitized.Add(name);
             }
 
             return sanitized.Count == 0 ? Array.Empty<string>() : sanitized.ToArray();
@@ -498,20 +484,7 @@ namespace ASMLite.Editor
             return true;
         }
 
-        private static bool StringArraysEqual(string[] left, string[] right)
-        {
-            left = left ?? Array.Empty<string>();
-            right = right ?? Array.Empty<string>();
-            if (left.Length != right.Length)
-                return false;
-
-            for (int index = 0; index < left.Length; index++)
-            {
-                if (!string.Equals(left[index], right[index], StringComparison.Ordinal))
-                    return false;
-            }
-
-            return true;
-        }
+        private static bool StringArraysEqual(string[] left, string[] right) =>
+            (left ?? Array.Empty<string>()).SequenceEqual(right ?? Array.Empty<string>(), StringComparer.Ordinal);
     }
 }

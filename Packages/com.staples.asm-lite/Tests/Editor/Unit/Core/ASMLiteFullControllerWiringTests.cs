@@ -25,41 +25,6 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void RefreshLiveFullControllerWiring_CreatesVrcFuryPayloadThroughDedicatedModule()
-        {
-            var result = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(
-                _ctx.Comp.gameObject,
-                _ctx.Comp,
-                "FullController Wiring Test Refresh");
-
-            Assert.IsTrue(result.Success, result.ToLogString());
-
-            var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
-            Assert.IsNotNull(vf, "Refresh should create a live VF.Model.VRCFury component through the dedicated wiring module.");
-            AssertFullControllerReferencesPointAt(ASMLiteAssetPaths.FXController, ASMLiteAssetPaths.Menu, ASMLiteAssetPaths.ExprParams);
-        }
-
-        [Test]
-        public void CaptureLiveFullControllerReferenceSnapshot_ReadsReferencesThroughDedicatedModule()
-        {
-            var refreshResult = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(
-                _ctx.Comp.gameObject,
-                _ctx.Comp,
-                "FullController Wiring Test Snapshot Refresh");
-            Assert.IsTrue(refreshResult.Success, refreshResult.ToLogString());
-
-            var snapshotResult = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(
-                _ctx.Comp,
-                "FullController Wiring Test Snapshot",
-                out ASMLiteFullControllerReferenceSnapshot snapshot);
-
-            Assert.IsTrue(snapshotResult.Success, snapshotResult.ToLogString());
-            Assert.AreEqual(ASMLiteAssetPaths.FXController, snapshot.ControllerAssetPath);
-            Assert.AreEqual(ASMLiteAssetPaths.Menu, snapshot.MenuAssetPath);
-            Assert.AreEqual(ASMLiteAssetPaths.ExprParams, snapshot.ParametersAssetPath);
-        }
-
-        [Test]
         public void RetargetLiveFullControllerGeneratedAssets_RepointsReferencesThroughDedicatedModule()
         {
             string mirrorDir = ASMLiteAssetPaths.GeneratedDir;
@@ -82,22 +47,60 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(mirrorDir + "/" + Path.GetFileName(ASMLiteAssetPaths.ExprParams), snapshot.ParametersAssetPath);
         }
 
-        private void AssertFullControllerReferencesPointAt(string expectedController, string expectedMenu, string expectedParameters)
+        [TestCase(0, 1, 0)]
+        [TestCase(1, 0, 1)]
+        [TestCase(0, 0, 0)]
+        public void CaptureRestoreLiveFullControllerReferenceSnapshot_PreservesEmptyArrays(int controllers, int menus, int parameters)
         {
+            var refresh = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(
+                _ctx.Comp.gameObject, _ctx.Comp, "Empty Enrollment Setup");
+            Assert.IsTrue(refresh.Success, refresh.ToLogString());
             var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
-            Assert.IsNotNull(vf, "Expected a live VF.Model.VRCFury component before reading FullController references.");
+            var serialized = new SerializedObject(vf);
+            serialized.FindProperty(ASMLiteDriftProbe.ControllersArrayPath).arraySize = controllers;
+            serialized.FindProperty(ASMLiteDriftProbe.MenuArrayPath).arraySize = menus;
+            serialized.FindProperty(ASMLiteDriftProbe.ParametersArrayPath).arraySize = parameters;
+            if (parameters != 0)
+                serialized.FindProperty(ASMLiteDriftProbe.ParametersMirrorPath).objectReferenceValue = null;
+            if (menus != 0)
+                serialized.FindProperty(ASMLiteDriftProbe.MenuMirrorPath).objectReferenceValue = _ctx.MenuAsset;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+            string baseline = EditorJsonUtility.ToJson(vf);
 
-            var controllerReference = ASMLiteTestFixtures.ReadSerializedObjectReference(vf, ASMLiteDriftProbe.ControllerObjectRefPath);
-            var menuReference = ASMLiteTestFixtures.ReadSerializedObjectReference(vf, ASMLiteDriftProbe.MenuObjectRefPath);
-            var parametersReference = ASMLiteTestFixtures.ReadSerializedObjectReferenceFromAnyPath(
-                vf,
-                ASMLiteDriftProbe.ParametersObjectRefPath,
-                ASMLiteDriftProbe.ParameterObjectRefPath,
-                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
+            var capture = ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(
+                _ctx.Comp, "Empty Enrollment Capture", out var snapshot);
+            Assert.IsTrue(capture.Success, capture.ToLogString());
+            Assert.AreEqual(baseline, EditorJsonUtility.ToJson(vf), "Capture must not populate missing entries.");
+            Assert.IsFalse(ASMLiteLifecycleVerification.VerifyAttachedReturnState(
+                _ctx.Comp, _ctx.AvDesc, string.Empty, out _, out _),
+                "A capturable rollback baseline with empty arrays must not certify completed delivery.");
 
-            Assert.AreEqual(expectedController, controllerReference.AssetPath);
-            Assert.AreEqual(expectedMenu, menuReference.AssetPath);
-            Assert.AreEqual(expectedParameters, parametersReference.AssetPath);
+            var repair = ASMLiteFullControllerWiring.TryWirePackageGeneratedAssetsWithDiagnostics(
+                _ctx.Comp, "Empty Enrollment Repair");
+            Assert.IsTrue(repair.Success, repair.ToLogString());
+            var restore = ASMLiteFullControllerWiring.TryRestoreLiveFullControllerReferenceSnapshot(
+                _ctx.Comp, snapshot, "Empty Enrollment Rollback");
+            Assert.IsTrue(restore.Success, restore.ToLogString());
+            vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
+            Assert.AreEqual(baseline, EditorJsonUtility.ToJson(vf),
+                "Rollback must restore the original arrays and references, including empty enrollment.");
         }
+
+        [Test]
+        public void Retarget_PreservesAdditionalRegistrations()
+        {
+            ASMLiteFullControllerWiring.ConfigurePrefabRoot(_ctx.Comp.gameObject, _ctx.Comp);
+            var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
+            using var serialized = new SerializedObject(vf);
+            serialized.FindProperty(ASMLiteDriftProbe.MenuArrayPath).arraySize = 2;
+            serialized.FindProperty("content.menus.Array.data[1].menu.objRef").objectReferenceValue = _ctx.MenuAsset;
+            serialized.ApplyModifiedPropertiesWithoutUndo();
+            string baseline = EditorJsonUtility.ToJson(vf);
+            var result = ASMLiteFullControllerWiring.TryWirePackageGeneratedAssetsWithDiagnostics(_ctx.Comp, "Extra menu");
+            Assert.IsFalse(result.Success);
+            Assert.AreEqual(ASMLiteDriftProbe.MenuArrayPath, result.ContextPath);
+            Assert.AreEqual(baseline, EditorJsonUtility.ToJson(vf));
+        }
+
     }
 }

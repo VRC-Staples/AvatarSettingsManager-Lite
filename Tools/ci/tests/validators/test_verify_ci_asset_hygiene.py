@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,7 +45,7 @@ class VerifyCiAssetHygieneTests(unittest.TestCase):
 
     def run_verifier(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["python3", str(VERIFIER)],
+            [sys.executable, str(VERIFIER)],
             cwd=self.repo,
             capture_output=True,
             text=True,

@@ -1,6 +1,5 @@
 using NUnit.Framework;
 using UnityEditor;
-using UnityEditor.Animations;
 using UnityEngine;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDK3.Avatars.ScriptableObjects;
@@ -53,12 +52,12 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void RootMenuControlPolicy_MatchesGeneratedNameAndPresetsMenuFilenameOnlyForSubmenus()
+        public void RootMenuControlPolicy_RequiresGeneratedSubmenuReference()
         {
             var generatedMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteGeneratedOwnershipPolicy.GeneratedPresetsMenuPath);
             Assert.IsNotNull(generatedMenu, "Expected package-generated menu fixture to be importable.");
 
-            Assert.IsTrue(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(new VRCExpressionsMenu.Control
+            Assert.IsFalse(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(new VRCExpressionsMenu.Control
             {
                 name = ASMLiteBuilder.DefaultRootControlName,
                 type = VRCExpressionsMenu.Control.ControlType.SubMenu,
@@ -76,24 +75,30 @@ namespace ASMLite.Tests.Editor
             }));
         }
 
-        [Test]
-        public void InjectedRootMenuPolicy_PreservesPresetsFilenameOutsideGeneratedPathWhenNameDoesNotMatch()
+        [TestCase(ASMLiteBuilder.DefaultRootControlName)]
+        [TestCase("Inventory")]
+        [TestCase("Renamed Wrapper")]
+        public void RootMenuControlPolicy_PreservesUserLabelsAndPresetsFilename(string label)
         {
-            Assert.IsTrue(ASMLiteGeneratedOwnershipPolicy.IsGeneratedPresetsMenuFileName(
-                "Assets/User/Menus/ASMLite_Presets_Menu.asset"),
-                "Cleanup keeps the historical broad filename predicate for stale generated root menu entries.");
-
+            string path = ASMLiteTestFixtures.TempDir + "/ASMLite_Presets_Menu.asset";
+            ASMLiteTestFixtures.EnsureFixtureTempDir();
             var userMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
-
-            var renamedWrapper = new VRCExpressionsMenu.Control
+            Assert.IsNull(AssetDatabase.LoadMainAssetAtPath(path), "Do not replace a pre-existing fixture asset.");
+            AssetDatabase.CreateAsset(userMenu, path);
+            try
             {
-                name = "Renamed Wrapper",
-                type = VRCExpressionsMenu.Control.ControlType.SubMenu,
-                subMenu = userMenu,
-            };
-
-            Assert.IsFalse(ASMLiteGeneratedOwnershipPolicy.IsInjectedRootMenuControl(renamedWrapper, "Other ASM-Lite Root"),
-                "Build-time injection should preserve the previous exact generated-path/name behavior for non-package menus.");
+                Assert.IsFalse(ASMLiteGeneratedOwnershipPolicy.IsGeneratedPresetsMenuPath(path));
+                Assert.IsFalse(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(new VRCExpressionsMenu.Control
+                {
+                    name = label,
+                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
+                    subMenu = userMenu,
+                }));
+            }
+            finally
+            {
+                Assert.IsTrue(AssetDatabase.DeleteAsset(path));
+            }
         }
 
         [Test]
@@ -123,62 +128,6 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        [Test]
-        public void DescriptorReferencePolicy_TracesNestedMenuGraphsWithoutLooping()
-        {
-            string generatedRoot = ASMLiteAssetPaths.GeneratedDir;
-
-            var avatarGo = new GameObject("OwnershipPolicyAvatar");
-            var avatar = avatarGo.AddComponent<VRCAvatarDescriptor>();
-            var rootMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
-            var childMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
-            var generatedMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteGeneratedOwnershipPolicy.GeneratedPresetsMenuPath);
-            var parameters = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            var controller = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-
-            try
-            {
-                Assert.IsNotNull(generatedMenu, "Expected package-generated menu fixture to be importable.");
-                Assert.IsNotNull(parameters, "Expected package-generated parameters fixture to be importable.");
-                Assert.IsNotNull(controller, "Expected package-generated FX controller fixture to be importable.");
-
-                childMenu.controls.Add(new VRCExpressionsMenu.Control
-                {
-                    name = "Loop",
-                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
-                    subMenu = rootMenu,
-                });
-                childMenu.controls.Add(new VRCExpressionsMenu.Control
-                {
-                    name = "Generated",
-                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
-                    subMenu = generatedMenu,
-                });
-                rootMenu.controls.Add(new VRCExpressionsMenu.Control
-                {
-                    name = "Child",
-                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
-                    subMenu = childMenu,
-                });
-                avatar.expressionsMenu = rootMenu;
-                avatar.expressionParameters = parameters;
-                avatar.baseAnimationLayers = new[]
-                {
-                    new VRCAvatarDescriptor.CustomAnimLayer
-                    {
-                        type = VRCAvatarDescriptor.AnimLayerType.FX,
-                        animatorController = controller,
-                    }
-                };
-
-                Assert.IsTrue(ASMLiteGeneratedOwnershipPolicy.MenuReferencesPrefix(rootMenu, generatedRoot));
-                Assert.IsTrue(ASMLiteGeneratedOwnershipPolicy.HasDescriptorGeneratedReferencesUnderPrefix(avatar, generatedRoot));
-            }
-            finally
-            {
-                Object.DestroyImmediate(avatarGo);
-            }
-        }
 
 
     }

@@ -16,7 +16,7 @@ namespace ASMLite.Tests.Editor
     [TestFixture]
     [Category("Headless")]
     [Category("Integration")]
-    public class ASMLiteEditorWorkflowAutomationTests
+    public partial class ASMLiteEditorWorkflowAutomationTests
     {
         private const string SuiteName = nameof(ASMLiteEditorWorkflowAutomationTests);
         private AsmLiteTestContext _ctx;
@@ -53,25 +53,26 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void Automation_AddPrefabAndBake_AppliesPendingCustomizationDeterministically()
         {
+            const string kept = "Eyes/Tint";
+            const string excluded = "Eyes//Tint";
+            const string backslash = "Eyes\\Tint";
+            const string keptMode = "Mode";
+            const string excludedMode = " Mode ";
             Object.DestroyImmediate(_ctx.Comp.gameObject);
             _ctx.Comp = null;
             ASMLiteTestFixtures.SetExpressionParams(_ctx,
-                new VRCExpressionParameters.Parameter
-                {
-                    name = "Hat",
-                    valueType = VRCExpressionParameters.ValueType.Bool,
-                    defaultValue = 0f,
-                    saved = true,
-                    networkSynced = true,
-                },
-                new VRCExpressionParameters.Parameter
-                {
-                    name = "Mood",
-                    valueType = VRCExpressionParameters.ValueType.Float,
-                    defaultValue = 0f,
-                    saved = true,
-                    networkSynced = true,
-                });
+                new[] { kept, excluded, backslash, keptMode, excludedMode }
+                    .Select(name => new VRCExpressionParameters.Parameter
+                    {
+                        name = name,
+                        valueType = name == keptMode || name == excludedMode
+                            ? VRCExpressionParameters.ValueType.Float
+                            : VRCExpressionParameters.ValueType.Bool,
+                        defaultValue = 0f,
+                        saved = true,
+                        networkSynced = true,
+                    })
+                    .ToArray());
 
             var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
             try
@@ -81,7 +82,9 @@ namespace ASMLite.Tests.Editor
                 window.SetSlotCountForAutomation(4);
                 window.SetRootNameStateForAutomation(true, "  Tools Root  ");
                 window.SetInstallPathStateForAutomation(true, "  Tools/Automation  ");
-                window.SetParameterBackupExclusionsForAutomation(true, new[] { "Hat", " Hat ", "Mood" });
+                window.SetParameterBackupExclusionsForAutomation(true, new[] { excluded, excluded, " \t ", excludedMode });
+                string[] expectedExclusions = { excluded, excludedMode };
+                CollectionAssert.AreEqual(expectedExclusions, window.GetPendingCustomizationSnapshotForAutomation().ExcludedParameterNames);
 
                 window.AddPrefabForAutomation();
 
@@ -98,8 +101,19 @@ namespace ASMLite.Tests.Editor
                     "Automation add flow should preserve the pending install-path toggle.");
                 Assert.AreEqual("Tools/Automation", component.customInstallPath,
                     "Automation add flow should normalize pending install path before serialization.");
-                CollectionAssert.AreEqual(new[] { "Hat", "Mood" }, component.excludedParameterNames,
-                    "Automation add flow should sanitize pending parameter exclusions deterministically.");
+                CollectionAssert.AreEqual(expectedExclusions, component.excludedParameterNames,
+                    "Automation add must retain the exact pending exclusion key.");
+                CollectionAssert.AreEqual(expectedExclusions, window.GetAttachedCustomizationSnapshotForAutomation().ExcludedParameterNames);
+                var generatedParams = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(component,
+                    ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                    ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
+                Assert.IsNotNull(generatedParams);
+                var generatedNames = generatedParams.parameters.Select(p => p?.name).ToArray();
+                CollectionAssert.Contains(generatedNames, $"ASMLite_Bak_S1_{kept}");
+                CollectionAssert.Contains(generatedNames, $"ASMLite_Bak_S1_{backslash}");
+                CollectionAssert.Contains(generatedNames, $"ASMLite_Bak_S1_{keptMode}");
+                CollectionAssert.DoesNotContain(generatedNames, $"ASMLite_Bak_S1_{excluded}");
+                CollectionAssert.DoesNotContain(generatedNames, $"ASMLite_Bak_S1_{excludedMode}");
 
                 var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(component.gameObject);
                 Assert.IsNotNull(vf,
@@ -108,6 +122,12 @@ namespace ASMLite.Tests.Editor
                     "Automation add flow should clear prefab-instance FullController prefix overrides after syncing install-path routing through the helper object.");
                 AssertInstallPathRoutingHelper(_ctx.AvDesc, "Tools Root", "Tools/Automation/Tools Root",
                     "Automation add flow should persist deterministic install-path routing through the avatar helper object.");
+
+                window.SetParameterBackupExclusionsForAutomation(new[] { keptMode, backslash });
+                string[] attachedExclusions = { keptMode, backslash };
+                CollectionAssert.AreEqual(attachedExclusions, component.excludedParameterNames);
+                CollectionAssert.AreEqual(attachedExclusions, window.GetPendingCustomizationSnapshotForAutomation().ExcludedParameterNames);
+                CollectionAssert.AreEqual(attachedExclusions, window.GetAttachedCustomizationSnapshotForAutomation().ExcludedParameterNames);
             }
             finally
             {
@@ -455,6 +475,7 @@ namespace ASMLite.Tests.Editor
                 using (ASMLiteGeneratedAssetMirrorService.PushFailurePointForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.AfterStagedCopy))
                 {
                     LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\..*$"));
+                    LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\. Context: 'Assets/ASM-Lite/[^']+/GeneratedAssets__stage__[a-f0-9]{8}'\. Remediation: Disable the staged-copy failure injection after validating rollback behavior\. Diagnostic: \[ASM-Lite\] BUILD-302: \[ASM-Lite\] Injected staged-copy failure before vendorized mirror promotion\..*$"));
                     window.VendorizeForAutomation();
                 }
 
@@ -521,7 +542,7 @@ namespace ASMLite.Tests.Editor
                 using (ASMLiteLifecycleTransactionService.PushFailurePointForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringDetachVerify))
                 {
                     LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected detach verification failure after direct-delivery content was applied\..*$"));
-                    window.DetachForAutomation();
+                    Assert.IsFalse(window.DetachForAutomation());
                 }
 
                 var rolledBackComponent = _ctx.AvDesc.GetComponentInChildren<ASMLiteComponent>(true);
@@ -583,6 +604,8 @@ namespace ASMLite.Tests.Editor
                 AssertInstallPathRoutingHelper(_ctx.AvDesc, "Settings Manager", "Tools/VendorizeDetachRollback/Settings Manager",
                     "Vendorize + detach rollback setup should establish deterministic install-path routing before failure injection.");
 
+                var originalRouting = _ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing");
+                baselineComponent.customInstallPath = "Tools/NewRequest";
                 using (ASMLiteLifecycleTransactionService.PushFailurePointForTesting(ASMLiteLifecycleTransactionTestFailurePoint.DuringVendorizeDetachVerify))
                 {
                     LogAssert.Expect(LogType.Error, new Regex(@"^\[ASM-Lite\] Injected vendorize \+ detach verification failure after direct-delivery content was applied to vendorized assets\..*$"));
@@ -596,8 +619,8 @@ namespace ASMLite.Tests.Editor
                     "Vendorize + detach rollback should restore package-managed mode on the attached component after verify-stage failure.");
                 Assert.AreEqual(string.Empty, rolledBackComponent.vendorizedGeneratedAssetsPath,
                     "Vendorize + detach rollback should clear the tracked vendorized path after verify-stage failure.");
-                Assert.IsFalse(AssetDatabase.IsValidFolder("Assets/ASM-Lite/TestAvatar/GeneratedAssets"),
-                    "Vendorize + detach rollback should not leave the vendorized generated-assets folder behind after verify-stage failure.");
+                string owner = Path.GetDirectoryName(ASMLiteGeneratedAssetMirrorService.ResolveAvatarWorkingDirectory(_ctx.AvDesc));
+                Assert.IsFalse(AssetDatabase.IsValidFolder(owner.Replace('\\', '/') + "/GeneratedAssets"), "Rollback left a new delivery mirror.");
                 Assert.AreEqual(ASMLiteInstallationState.PackageManaged,
                     ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, rolledBackComponent),
                     "Vendorize + detach rollback should resolve the attached avatar back to PackageManaged tool state.");
@@ -611,6 +634,9 @@ namespace ASMLite.Tests.Editor
                     "Vendorize + detach rollback should preserve the selected parameter fallback path after verify-stage failure.");
                 Assert.AreEqual(baselineSnapshot.ParameterReferenceAssetPath, rollbackSnapshot.ParameterReferenceAssetPath,
                     "Vendorize + detach rollback should restore the FullController parameter asset reference path after verify-stage failure.");
+                Assert.AreSame(originalRouting, _ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing"));
+                AssertInstallPathRoutingHelper(_ctx.AvDesc, "Settings Manager", "Tools/VendorizeDetachRollback/Settings Manager",
+                    "Rollback must restore the applied route, not recompute from the newly requested path.");
             }
             finally
             {
@@ -752,6 +778,8 @@ namespace ASMLite.Tests.Editor
                 InvokeDetachForAutomation(window, firstRecovered, vendorizeToAssets: true);
                 Assert.IsNull(_ctx.AvDesc.GetComponentInChildren<ASMLiteComponent>(true),
                     "Vendorize + detach cycle should remove the editable ASM-Lite prefab after verified success.");
+                AssertInstallPathRoutingHelper(_ctx.AvDesc, "Settings Manager", "Tools/RepeatedLifecycle/Settings Manager",
+                    "Vendorize + detach must leave the menu route active before any recovery window opens.");
                 Assert.AreEqual(ASMLiteInstallationState.Vendorized,
                     ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
                     "Vendorize + detach cycle should leave the avatar classified as Vendorized after direct-delivery verification succeeds.");
@@ -910,67 +938,17 @@ namespace ASMLite.Tests.Editor
                 aid + " Expected exactly one populated FullController parameter fallback-group member.");
         }
 
-        private static void AssertCanonicalVendorizedGeneratedAssetsPath(
+        private void AssertCanonicalVendorizedGeneratedAssetsPath(
             string vendorizedGeneratedAssetsPath,
             string assertionMessage)
         {
             Assert.IsFalse(string.IsNullOrWhiteSpace(vendorizedGeneratedAssetsPath),
                 assertionMessage + " Expected a populated vendorized generated-assets folder path.");
-            Assert.IsTrue(vendorizedGeneratedAssetsPath.StartsWith("Assets/ASM-Lite/TestAvatar", StringComparison.Ordinal),
-                assertionMessage + " Expected the canonical vendorized generated-assets folder to stay under the TestAvatar vendorized root.");
+            Assert.IsTrue(AssetDatabase.IsValidFolder(vendorizedGeneratedAssetsPath), assertionMessage);
+            var ownership = ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(_ctx.AvDesc, vendorizedGeneratedAssetsPath);
+            Assert.IsTrue(ownership.Success, assertionMessage + " " + ownership.Message);
             Assert.IsTrue(vendorizedGeneratedAssetsPath.EndsWith("/GeneratedAssets", StringComparison.Ordinal),
                 assertionMessage + " Expected the canonical vendorized generated-assets folder to end with '/GeneratedAssets'.");
-        }
-
-        private static void ResetDescriptorToDefaultGeneratedAssetReferences(VRC.SDK3.Avatars.Components.VRCAvatarDescriptor avatar)
-        {
-            Assert.IsNotNull(avatar, "Default-reference regression setup requires a valid avatar descriptor.");
-            var layers = avatar.baseAnimationLayers;
-            if (layers == null || layers.Length < 5)
-                layers = new VRC.SDK3.Avatars.Components.VRCAvatarDescriptor.CustomAnimLayer[5];
-
-            layers[4] = new VRC.SDK3.Avatars.Components.VRCAvatarDescriptor.CustomAnimLayer
-            {
-                type = VRC.SDK3.Avatars.Components.VRCAvatarDescriptor.AnimLayerType.FX,
-                isDefault = true,
-                isEnabled = true,
-                animatorController = null
-            };
-            avatar.baseAnimationLayers = layers;
-            avatar.expressionParameters = AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            avatar.expressionsMenu = AssetDatabase.LoadAssetAtPath<VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
-            Assert.IsNotNull(avatar.expressionParameters,
-                "Default-reference regression setup expected package-generated expression parameters to exist.");
-            Assert.IsNotNull(avatar.expressionsMenu,
-                "Default-reference regression setup expected package-generated expressions menu to exist.");
-            EditorUtility.SetDirty(avatar);
-            AssetDatabase.SaveAssets();
-            AssetDatabase.Refresh();
-        }
-
-        private static void AssertDescriptorGeneratedReferencesUnderPrefix(
-            VRC.SDK3.Avatars.Components.VRCAvatarDescriptor avatar,
-            string expectedPrefix,
-            string assertionMessage)
-        {
-            Assert.IsNotNull(avatar, assertionMessage + " Expected a valid avatar descriptor.");
-            AssertAssetPathUnderPrefix(AssetDatabase.GetAssetPath(avatar.expressionParameters), expectedPrefix,
-                assertionMessage + " Expression parameters were not retargeted.");
-            AssertAssetPathUnderPrefix(AssetDatabase.GetAssetPath(avatar.expressionsMenu), expectedPrefix,
-                assertionMessage + " Expressions menu was not retargeted.");
-
-            var fxLayer = avatar.baseAnimationLayers.FirstOrDefault(layer =>
-                layer.type == VRC.SDK3.Avatars.Components.VRCAvatarDescriptor.AnimLayerType.FX);
-            AssertAssetPathUnderPrefix(AssetDatabase.GetAssetPath(fxLayer.animatorController), expectedPrefix,
-                assertionMessage + " FX controller was not retargeted.");
-        }
-
-        private static void AssertAssetPathUnderPrefix(string assetPath, string expectedPrefix, string assertionMessage)
-        {
-            Assert.IsFalse(string.IsNullOrWhiteSpace(assetPath),
-                assertionMessage + " Expected a populated asset path.");
-            Assert.IsTrue(assetPath.Replace('\\', '/').StartsWith(expectedPrefix.TrimEnd('/') + "/", StringComparison.Ordinal),
-                assertionMessage + $" Expected '{assetPath}' under '{expectedPrefix}'.");
         }
 
         private static void InvokeDetachForAutomation(ASMLite.Editor.ASMLiteWindow window, ASMLiteComponent component, bool vendorizeToAssets)

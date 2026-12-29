@@ -1,5 +1,4 @@
 using System;
-using System.Reflection;
 using System.Linq;
 using NUnit.Framework;
 using UnityEditor;
@@ -19,7 +18,7 @@ namespace ASMLite.Tests.Editor
     [TestFixture]
     [Category("Headless")]
     [Category("Integration")]
-    public class ASMLiteVRCFuryPipelineTests
+    public partial class ASMLiteVRCFuryPipelineTests
     {
         private const string SuiteName = nameof(ASMLiteVRCFuryPipelineTests);
         private static ASMLiteGeneratedAssetTestIsolation.GeneratedAssetsSnapshot s_classGeneratedAssetsBaseline;
@@ -84,206 +83,38 @@ namespace ASMLite.Tests.Editor
                 ASMLiteAssetPaths.Prefab,
             };
 
-        private static object AddVrcFuryToggle(
-            GameObject owner,
-            bool useGlobalParam,
-            string globalParam,
-            string menuPath,
-            string name,
-            bool defaultOn = false,
-            bool saved = true)
+        [Test]
+        public void BudgetProjection_PlannedToggleAndPendingSettings_MatchGeneratedContribution()
         {
-            var vrcFuryType = FindRequiredType("VF.Model.VRCFury");
-            var toggleType = FindRequiredType("VF.Model.Feature.Toggle");
-            var vrcFury = owner.AddComponent(vrcFuryType);
-            var toggle = Activator.CreateInstance(toggleType);
-
-            SetField(toggle, "useGlobalParam", useGlobalParam);
-            SetField(toggle, "globalParam", globalParam ?? string.Empty);
-            if (TrySetField(toggle, "menuPath", menuPath ?? string.Empty))
-            {
-                SetField(toggle, "name", name ?? string.Empty);
-            }
-            else
-            {
-                SetField(toggle, "name", CombineVrcFuryMenuPath(menuPath, name));
-            }
-            SetField(toggle, "defaultOn", defaultOn);
-            SetField(toggle, "saved", saved);
-            SetField(vrcFury, "content", toggle);
-            return toggle;
+            var owner = new GameObject("BudgetToggle");
+            owner.transform.SetParent(_ctx.AvatarGo.transform, false);
+            AddVrcFuryToggle(owner, useGlobalParam: false, globalParam: "", menuPath: "Clothes", name: "Coat");
+            _ctx.Comp.slotCount = 2;
+            var settings = ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(_ctx.Comp);
+            var budget = ASMLiteBuilder.CalculateParameterBudget(_ctx.AvDesc, settings);
+            Assert.AreEqual(1, budget.OriginalCount);
+            Assert.IsFalse(budget.Complete, "Planned VRCFury input is an estimate, not simulated final output.");
+            Assert.AreEqual(1, ASMLiteBuilder.Build(_ctx.Comp));
+            Assert.AreEqual(LoadGeneratedParams("budget parity").parameters.Length, budget.Contribution);
+            UnityEngine.Object.DestroyImmediate(_ctx.Comp.gameObject);
+            var pending = ASMLiteBuilder.CalculateParameterBudget(_ctx.AvDesc, settings);
+            Assert.AreEqual(budget.Total, pending.Total, "Discovery must work before a new component is installed.");
+            Assert.IsNull(_ctx.AvatarGo.GetComponentInChildren<ASMLiteComponent>(true));
         }
 
-        private static object AddVrcFuryFullController(GameObject owner, VRCExpressionParameters parameters, params string[] globalParams)
+        private AnimatorController LoadGeneratedController(string aid)
         {
-            return AddVrcFuryFullController(owner, parameters, allNonsyncedAreGlobal: false, globalParams: globalParams);
-        }
-
-        private static object AddVrcFuryFullController(
-            GameObject owner,
-            VRCExpressionParameters parameters,
-            bool allNonsyncedAreGlobal,
-            params string[] globalParams)
-        {
-            var vrcFuryType = FindRequiredType("VF.Model.VRCFury");
-            var fullControllerType = FindRequiredType("VF.Model.Feature.FullController");
-            var vrcFury = owner.AddComponent(vrcFuryType);
-            var fullController = Activator.CreateInstance(fullControllerType);
-
-            var prmsField = fullControllerType.GetField("prms", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Type paramsEntryType = null;
-            if (prmsField != null)
-            {
-                var args = prmsField.FieldType.GetGenericArguments();
-                if (args.Length > 0)
-                    paramsEntryType = args[0];
-                else if (prmsField.FieldType.IsArray)
-                    paramsEntryType = prmsField.FieldType.GetElementType();
-            }
-
-            if (paramsEntryType != null)
-            {
-                var parametersField = paramsEntryType.GetField("parameters", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                Assert.IsNotNull(parametersField, "Expected VRCFury FullController.ParamsEntry.parameters field.");
-                var paramsEntry = Activator.CreateInstance(paramsEntryType);
-                var guidParams = Activator.CreateInstance(parametersField.FieldType);
-                SetField(guidParams, "objRef", parameters);
-                parametersField.SetValue(paramsEntry, guidParams);
-
-                var prms = prmsField.GetValue(fullController);
-                if (prmsField.FieldType.IsArray)
-                {
-                    var array = Array.CreateInstance(paramsEntryType, 1);
-                    array.SetValue(paramsEntry, 0);
-                    prmsField.SetValue(fullController, array);
-                }
-                else
-                {
-                    ((System.Collections.IList)prms).Add(paramsEntry);
-                }
-            }
-            else
-            {
-                var legacyParametersField = fullControllerType.GetField("parameters", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-                Assert.IsNotNull(legacyParametersField, "Expected VRCFury FullController parameters field.");
-                var guidParams = Activator.CreateInstance(legacyParametersField.FieldType);
-                SetField(guidParams, "objRef", parameters);
-                legacyParametersField.SetValue(fullController, guidParams);
-            }
-
-            var globalsField = fullControllerType.GetField("globalParams", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Assert.IsNotNull(globalsField, "Expected VRCFury FullController.globalParams field.");
-
-            var allNonsyncedField = fullControllerType.GetField("allNonsyncedAreGlobal", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (allNonsyncedField != null)
-                allNonsyncedField.SetValue(fullController, allNonsyncedAreGlobal);
-
-            if (globalParams != null)
-            {
-                if (globalsField.FieldType.IsArray)
-                {
-                    var array = Array.CreateInstance(typeof(string), globalParams.Length);
-                    for (int i = 0; i < globalParams.Length; i++)
-                        array.SetValue(globalParams[i], i);
-                    globalsField.SetValue(fullController, array);
-                }
-                else
-                {
-                    var globals = (System.Collections.IList)globalsField.GetValue(fullController);
-                    for (int i = 0; i < globalParams.Length; i++)
-                        globals.Add(globalParams[i]);
-                }
-            }
-
-            SetField(vrcFury, "content", fullController);
-            return fullController;
-        }
-
-        private static Type FindRequiredType(string fullName)
-        {
-            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
-            {
-                var type = assembly.GetType(fullName, throwOnError: false);
-                if (type != null)
-                    return type;
-            }
-
-            Assert.Ignore($"VRCFury test fixture type '{fullName}' was not found in this Unity project.");
-            return null;
-        }
-
-        private static void SetField(object target, string fieldName, object value)
-        {
-            var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Assert.IsNotNull(field, $"Expected field '{fieldName}' on '{target.GetType().FullName}'.");
-            field.SetValue(target, value);
-        }
-
-        private static bool TrySetField(object target, string fieldName, object value)
-        {
-            var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            if (field == null)
-                return false;
-            field.SetValue(target, value);
-            return true;
-        }
-
-        private static string CombineVrcFuryMenuPath(string menuPath, string name)
-        {
-            string cleanedMenuPath = (menuPath ?? string.Empty).Trim('/');
-            string cleanedName = (name ?? string.Empty).Trim('/');
-            if (string.IsNullOrEmpty(cleanedMenuPath))
-                return cleanedName;
-            if (string.IsNullOrEmpty(cleanedName))
-                return cleanedMenuPath;
-            return $"{cleanedMenuPath}/{cleanedName}";
-        }
-
-        private static object GetField(object target, string fieldName)
-        {
-            var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Assert.IsNotNull(field, $"Expected field '{fieldName}' on '{target.GetType().FullName}'.");
-            return field.GetValue(target);
-        }
-
-        private static bool FullControllerGlobalParamsContains(object fullController, string parameterName)
-        {
-            var globals = GetField(fullController, "globalParams") as System.Collections.IEnumerable;
-            Assert.IsNotNull(globals, "Expected VRCFury FullController.globalParams to be enumerable.");
-
-            foreach (var item in globals)
-            {
-                if (string.Equals(item as string, parameterName, StringComparison.Ordinal))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool ReadBoolField(object target, string fieldName)
-        {
-            var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Assert.IsNotNull(field, $"Expected field '{fieldName}' on '{target.GetType().FullName}'.");
-            return (bool)field.GetValue(target);
-        }
-
-        private static string ReadStringField(object target, string fieldName)
-        {
-            var field = target.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-            Assert.IsNotNull(field, $"Expected field '{fieldName}' on '{target.GetType().FullName}'.");
-            return (string)field.GetValue(target);
-        }
-
-        private static AnimatorController LoadGeneratedController(string aid)
-        {
-            var generatedCtrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+            var generatedCtrl = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
             Assert.IsNotNull(generatedCtrl, $"{aid}: generated FX controller must exist.");
             return generatedCtrl;
         }
 
-        private static VRCExpressionParameters LoadGeneratedParams(string aid)
+        private VRCExpressionParameters LoadGeneratedParams(string aid)
         {
-            var generatedExpr = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+            var generatedExpr = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsNotNull(generatedExpr, $"{aid}: generated expression params must exist.");
             Assert.IsNotNull(generatedExpr.parameters, $"{aid}: generated expression params list must not be null.");
             return generatedExpr;
@@ -331,9 +162,10 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(liveMenuSettingsBefore, liveMenuSettingsAfter,
                 $"Build should not inject Settings Manager into fixture descriptor root menu. before={liveMenuSettingsBefore}, after={liveMenuSettingsAfter}.");
 
-            var generatedCtrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-            var generatedExpr = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            var generatedMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            var generatedCtrl = LoadGeneratedController(nameof(Build_WritesGeneratedAssets_ButDoesNotMutateFixtureDescriptorSurfaces));
+            var generatedExpr = LoadGeneratedParams(nameof(Build_WritesGeneratedAssets_ButDoesNotMutateFixtureDescriptorSurfaces));
+            var generatedMenu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(_ctx.Comp,
+                ASMLiteDriftProbe.MenuObjectRefPath);
 
             Assert.IsNotNull(generatedCtrl, "generated FX controller must exist.");
             Assert.IsNotNull(generatedExpr, "generated expression params must exist.");
@@ -341,11 +173,11 @@ namespace ASMLite.Tests.Editor
 
             Assert.AreEqual(2, generatedCtrl.layers.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer),
                 "generated FX controller should carry one ASMLite layer per configured slot.");
-            Assert.AreEqual(4,
+            Assert.AreEqual(3,
                 generatedExpr.parameters.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedExpressionParameter),
-                "generated expression params should contain ASMLite_Ctrl + one Clear-default key + one backup per slot.");
+                "generated expression params should contain ASMLite_Ctrl + one backup per slot, without unused default storage.");
             Assert.AreEqual(1,
-                generatedMenu.controls.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl),
+                generatedMenu.controls.Count(control => ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, _ctx.AvDesc)),
                 "generated root menu should contain one Settings Manager wrapper.");
         }
 
@@ -394,8 +226,8 @@ namespace ASMLite.Tests.Editor
                 "regression guard: first rebuild must not require a second upload cycle to evict stale FX schema names.");
             Assert.IsTrue(rebuiltExpr.parameters.Any(p => p != null && p.name == "ASMLite_Bak_S1_Brokered_Clothing/Rezz"),
                 "regression guard: first rebuild must emit backup key for the current brokered parameter.");
-            Assert.IsTrue(rebuiltExpr.parameters.Any(p => p != null && p.name == "ASMLite_Def_Brokered_Clothing/Rezz"),
-                "regression guard: first rebuild must emit Clear Preset default key for the current brokered parameter.");
+            Assert.IsFalse(rebuiltExpr.parameters.Any(p => p != null && p.name.StartsWith("ASMLite_Def_", StringComparison.Ordinal)),
+                "Literal Clear defaults must not require expression default storage.");
         }
 
         [Test, Category("Integration")]
@@ -471,8 +303,8 @@ namespace ASMLite.Tests.Editor
                 });
 
             int buildResult = ASMLiteBuilder.Build(_ctx.Comp);
-            Assert.AreEqual(3, buildResult,
-                $"discovery should still observe all descriptor entries before generation dedupe. got {buildResult}.");
+            Assert.AreEqual(2, buildResult,
+                "Build must report one backed-up parameter per distinct descriptor name.");
 
             var generatedCtrl = LoadGeneratedController("duplicate descriptor dedupe");
             var generatedExpr = LoadGeneratedParams("duplicate descriptor dedupe");
@@ -525,10 +357,8 @@ namespace ASMLite.Tests.Editor
                 "regression guard: generated backup keys must include broker deterministic source names without rewriting.");
             Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == "ASMLite_Bak_S1_ASM_VF_Outfit_Hat__Avatar_ASM_Lite"),
                 "regression guard: generated backup keys must include broker deterministic source names without rewriting.");
-            Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == "ASMLite_Def_ASM_VF_Outfit_Hood__Avatar_ASM_Lite"),
-                "regression guard: generated Clear Preset default keys must include broker deterministic source names without rewriting.");
-            Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == "ASMLite_Def_ASM_VF_Outfit_Hat__Avatar_ASM_Lite"),
-                "regression guard: generated Clear Preset default keys must include broker deterministic source names without rewriting.");
+            Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name.StartsWith("ASMLite_Def_", StringComparison.Ordinal)),
+                "Literal Clear defaults must not require expression default storage.");
         }
 
         [Test, Category("Integration")]
@@ -565,14 +395,14 @@ namespace ASMLite.Tests.Editor
                 "regression guard: generated FX controller must declare the VRCFury toggle source parameter.");
             Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == backup),
                 "regression guard: generated expression params must include a slot backup for the VRCFury toggle source.");
-            Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
-                "regression guard: generated expression params must include the Clear Preset default key for the VRCFury toggle source.");
+            Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
+                "Literal Clear defaults must not require expression default storage.");
 
             Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == source && p.name == backup),
                 "save must copy VRCFury toggle source into the slot backup.");
             Assert.IsTrue(loadDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == backup && p.name == source),
                 "load must copy the slot backup back into the VRCFury toggle source.");
-            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == defaultKey && p.name == source),
+            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Set && p.name == source && p.value == 0f),
                 "clear preset must restore the VRCFury toggle source default.");
         }
 
@@ -582,7 +412,7 @@ namespace ASMLite.Tests.Editor
             _ctx.Comp.slotCount = 1;
             ASMLiteTestFixtures.SetExpressionParams(_ctx);
 
-            var toggleGo = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "RezzToggle");
+            var toggleGo = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "Rezz Toggle");
             var toggle = AddVrcFuryToggle(
                 toggleGo,
                 useGlobalParam: false,
@@ -592,16 +422,50 @@ namespace ASMLite.Tests.Editor
                 defaultOn: false,
                 saved: true);
 
-            string plannedSource = ASMLiteToggleNameBroker
-                .DiscoverPlannedToggleExpressionParameters(_ctx.AvatarGo, _ctx.AvDesc)
-                .Single()
-                .name;
+            var excludedToggleGo = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "Rezz-Toggle");
+            var excludedToggle = AddVrcFuryToggle(
+                excludedToggleGo,
+                useGlobalParam: false,
+                globalParam: string.Empty,
+                menuPath: "Clothing",
+                name: "Rezz",
+                defaultOn: true);
+
+            var planned = ASMLiteToggleNameBroker.DiscoverPlannedToggleExpressionParameters(_ctx.AvatarGo, _ctx.AvDesc);
+            string plannedSource = planned.Single(p => p.defaultValue == 0f).name;
+            string excludedSource = planned.Single(p => p.defaultValue == 1f).name;
+            Assert.AreEqual(plannedSource + "_3", excludedSource);
             string backup = $"ASMLite_Bak_S1_{plannedSource}";
             string defaultKey = $"ASMLite_Def_{plannedSource}";
 
-            int buildResult = ASMLiteBuilder.Build(_ctx.Comp);
-            Assert.AreEqual(1, buildResult,
-                $"surface VRCFury toggles should be planned into generated assets before VRCFury bake. got {buildResult}.");
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try
+            {
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
+                CollectionAssert.AreEqual(new[] { plannedSource, excludedSource }, window.GetVisibleParameterBackupOptionsForAutomation());
+                window.SetParameterBackupExclusionsForAutomation(new[] { excludedSource });
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(window);
+            }
+
+            CollectionAssert.AreEqual(new[] { excludedSource }, _ctx.Comp.excludedParameterNames);
+            excludedToggleGo.transform.SetSiblingIndex(0);
+
+            Assert.Less(new ASMLiteTogglePreprocessAvatarCallback().callbackOrder, _ctx.Comp.PreprocessOrder,
+                "SDK preprocessing must enroll names before the component consumes them.");
+            Assert.IsTrue(new ASMLiteToggleBuildRequestedCallback().OnBuildRequested(
+                VRC.SDKBase.Editor.BuildPipeline.VRCSDKRequestedBuildType.Avatar));
+            Assert.IsTrue(ReadBoolField(toggle, "useGlobalParam"),
+                "Build-request enrollment must precede generated-asset consumption.");
+            Assert.AreEqual(plannedSource, ReadStringField(toggle, "globalParam"));
+            Assert.AreEqual(excludedSource, ReadStringField(excludedToggle, "globalParam"));
+            Assert.IsTrue(new ASMLiteTogglePreprocessAvatarCallback().OnPreprocessAvatar(_ctx.AvatarGo));
+            Assert.AreEqual(plannedSource, ReadStringField(toggle, "globalParam"));
+            Assert.AreEqual(excludedSource, ReadStringField(excludedToggle, "globalParam"));
+            Assert.AreEqual(1, ASMLiteBuilder.Build(_ctx.Comp),
+                "The builder must omit only the enrolled toggle selected for exclusion before reorder.");
 
             var generatedCtrl = LoadGeneratedController("surface VF toggle global");
             var generatedExpr = LoadGeneratedParams("surface VF toggle global");
@@ -612,24 +476,24 @@ namespace ASMLite.Tests.Editor
                 "regression guard: generated FX controller must declare the planned VRCFury surface-toggle parameter.");
             Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == backup),
                 "regression guard: generated expression params must include a slot backup for the planned VRCFury surface-toggle parameter.");
-            Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
-                "regression guard: generated expression params must include the Clear Preset default key for the planned VRCFury surface-toggle parameter.");
+            Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
+                "Literal Clear defaults must not require expression default storage.");
             Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == plannedSource && p.name == backup),
                 "save must copy planned VRCFury surface-toggle source into the slot backup.");
             Assert.IsTrue(loadDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == backup && p.name == plannedSource),
                 "load must copy the slot backup back into the planned VRCFury surface-toggle source.");
+            Assert.IsFalse(saveDriver.parameters.Any(p => p.source == excludedSource));
+            Assert.IsFalse(loadDriver.parameters.Any(p => p.name == excludedSource));
+            Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name == $"ASMLite_Bak_S1_{excludedSource}"));
 
-            var callback = new ASMLiteTogglePreprocessAvatarCallback();
-            Assert.IsTrue(callback.OnPreprocessAvatar(_ctx.AvatarGo),
-                "preprocess enrollment callback should not block VRCFury/SDK preprocessing.");
             Assert.IsTrue(ReadBoolField(toggle, "useGlobalParam"),
                 "preprocess enrollment should make the surface toggle consume the planned global parameter before VRCFury bakes.");
             Assert.AreEqual(plannedSource, ReadStringField(toggle, "globalParam"),
                 "preprocess enrollment should use the same planned source name that generated assets backed up.");
 
             var restore = ASMLiteToggleNameBroker.RestorePendingMutations(warnOnNoData: false);
-            Assert.AreEqual(1, restore.RestoredCount,
-                "preprocess enrollment should leave a restore record for source-avatar cleanup.");
+            Assert.AreEqual(2, restore.RestoredCount,
+                "Preprocess must retain restore records for both toggles, even if one is not backed up.");
             Assert.IsFalse(ReadBoolField(toggle, "useGlobalParam"),
                 "restore should return surface toggle useGlobalParam to its original false value.");
             Assert.AreEqual(string.Empty, ReadStringField(toggle, "globalParam"),
@@ -716,8 +580,8 @@ namespace ASMLite.Tests.Editor
                     "regression guard: generated expression params must include a slot 1 backup for the VRCFury FullController source.");
                 Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == backupSlot2),
                     "repro guard: generated expression params must include a slot 2 backup so loading untouched slot 2 resets the lollipop toggle.");
-                Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
-                    "regression guard: generated expression params must include the Clear Preset default key for the VRCFury FullController source.");
+                Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
+                    "Literal Clear defaults must not require expression default storage.");
 
                 Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == source && p.name == backupSlot1),
                     "save must copy VRCFury FullController source into the slot 1 backup.");
@@ -777,8 +641,19 @@ namespace ASMLite.Tests.Editor
                     "regression guard: generated expression params must include a slot 1 backup for the FullController.prms source.");
                 Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == backupSlot2),
                     "repro guard: generated expression params must include a slot 2 backup so loading untouched slot 2 resets the lollipop toggle.");
-                Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
-                    "regression guard: generated expression params must include the Clear Preset default key for the FullController.prms source.");
+                Assert.IsFalse(generatedExpr.parameters.Any(p => p != null && p.name == defaultKey),
+                    "Clear Preset uses literal driver values, not expression default storage.");
+                for (int slot = 1; slot <= 2; slot++)
+                {
+                    var resetDriver = LoadSlotDriver("full controller prms literal reset", generatedCtrl,
+                        $"ASMLite_Slot{slot}", $"ResetSlot{slot}");
+                    foreach (string destination in new[] { source, slot == 1 ? backupSlot1 : backupSlot2 })
+                    {
+                        var reset = resetDriver.parameters.Single(p => p.name == destination);
+                        Assert.AreEqual(VRC_AvatarParameterDriver.ChangeType.Set, reset.type, destination);
+                        Assert.AreEqual(0f, reset.value, destination);
+                    }
+                }
                 Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == source && p.name == backupSlot1),
                     "save must copy FullController.prms source into the slot 1 backup.");
                 Assert.IsTrue(loadSlot2Driver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == backupSlot2 && p.name == source),
@@ -803,11 +678,10 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test, Category("Integration")]
-        public void Regression_BoolCopyDrivers_PreClearDestinationBeforeCopy()
+        public void Regression_BoolCopyDrivers_UseDirectCopyWithNoDestinationPreClear()
         {
             const string source = "Menu/BoolToggle";
             const string backup = "ASMLite_Bak_S1_Menu/BoolToggle";
-            const string defaultKey = "ASMLite_Def_Menu/BoolToggle";
 
             _ctx.Comp.slotCount = 1;
             ASMLiteTestFixtures.SetExpressionParams(_ctx,
@@ -829,13 +703,15 @@ namespace ASMLite.Tests.Editor
             var loadDriver = LoadSlotDriver("bool copy driver", generatedCtrl, "ASMLite_Slot1", "LoadSlot1");
             var resetDriver = LoadSlotDriver("bool copy driver", generatedCtrl, "ASMLite_Slot1", "ResetSlot1");
 
-            AssertHasPreClearBeforeCopy("bool copy save", saveDriver, source, backup);
-            AssertHasPreClearBeforeCopy("bool copy load", loadDriver, backup, source);
-            AssertHasPreClearBeforeCopy("bool copy reset backup", resetDriver, defaultKey, backup);
-            AssertHasPreClearBeforeCopy("bool copy reset source", resetDriver, defaultKey, source);
+            AssertDirectCopy("bool copy save", saveDriver, source, backup);
+            AssertDirectCopy("bool copy load", loadDriver, backup, source);
+            Assert.AreEqual(3, resetDriver.parameters.Count);
+            Assert.IsTrue(resetDriver.parameters.All(p => p.type == VRC_AvatarParameterDriver.ChangeType.Set));
+            Assert.AreEqual(1f, resetDriver.parameters.Single(p => p.name == backup).value);
+            Assert.AreEqual(1f, resetDriver.parameters.Single(p => p.name == source).value);
         }
 
-        private static void AssertHasPreClearBeforeCopy(string aid, VRC_AvatarParameterDriver driver, string source, string destination)
+        private static void AssertDirectCopy(string aid, VRC_AvatarParameterDriver driver, string source, string destination)
         {
             int copyIndex = driver.parameters.FindIndex(parameter =>
                 parameter.type == VRC_AvatarParameterDriver.ChangeType.Copy
@@ -844,14 +720,10 @@ namespace ASMLite.Tests.Editor
             Assert.GreaterOrEqual(copyIndex, 0,
                 $"{aid}: expected Copy {source} -> {destination}.");
 
-            int preClearIndex = driver.parameters.FindIndex(parameter =>
+            Assert.IsFalse(driver.parameters.Any(parameter =>
                 parameter.type == VRC_AvatarParameterDriver.ChangeType.Set
-                && parameter.name == destination
-                && parameter.value == 0f);
-            Assert.GreaterOrEqual(preClearIndex, 0,
-                $"{aid}: expected Set false before Copy into bool destination '{destination}'.");
-            Assert.Less(preClearIndex, copyIndex,
-                $"{aid}: Set false must run before Copy into bool destination '{destination}'.");
+                && parameter.name == destination),
+                $"{aid}: Copy must write the Boolean destination directly without a redundant Set.");
         }
 
         [Test, Category("Integration")]
@@ -860,10 +732,18 @@ namespace ASMLite.Tests.Editor
             const string legacySource = "LegacyBrokered_Menu/Hat";
             const string legacyBackup = "ASMLite_Bak_S1_LegacyBrokered_Menu/Hat";
 
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(stubAsset, "deterministic rebuild setup: generated expression parameters asset must exist.");
-            stubAsset.parameters = new[]
+            _ctx.Comp.slotCount = 1;
+            ASMLiteTestFixtures.AddExpressionParam(_ctx, legacySource, VRCExpressionParameters.ValueType.Bool, 1f);
+            Assert.AreEqual(1, ASMLiteBuilder.Build(_ctx.Comp));
+
+            string workingDir = ASMLiteAssetPaths.ResolveGeneratedDirectory(_ctx.Comp);
+            Assert.AreEqual(ASMLiteGeneratedAssetMirrorService.ResolveAvatarWorkingDirectory(_ctx.AvDesc), workingDir);
+            var workingParams = LoadGeneratedParams("deterministic rebuild setup");
+            Assert.AreEqual(ASMLiteAssetPaths.InGeneratedDirectory(workingDir, ASMLiteAssetPaths.ExprParams),
+                AssetDatabase.GetAssetPath(workingParams));
+            workingParams.parameters = new[]
             {
+                workingParams.parameters.Single(parameter => parameter.name == ASMLiteBuilder.CtrlParam),
                 new VRCExpressionParameters.Parameter
                 {
                     name = legacyBackup,
@@ -873,10 +753,8 @@ namespace ASMLite.Tests.Editor
                     networkSynced = true,
                 }
             };
-            EditorUtility.SetDirty(stubAsset);
+            EditorUtility.SetDirty(workingParams);
             AssetDatabase.SaveAssets();
-
-            _ctx.Comp.slotCount = 1;
 
             var toggle = AddVrcFuryToggle(
                 _ctx.AvatarGo,
@@ -925,6 +803,8 @@ namespace ASMLite.Tests.Editor
                 "regression guard: deterministic backup key must be generated from deterministic source.");
             Assert.IsTrue(generatedExpr.parameters.Any(p => p != null && p.name == legacyBackup),
                 "regression guard: mapped legacy backup alias must remain preserved for preset continuity.");
+            Assert.IsFalse(generatedCtrl.parameters.Any(p => p.name == deterministicBackup || p.name == legacyBackup),
+                "Deterministic and legacy backup storage must not be duplicated in FX.");
 
             Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicSource && p.name == deterministicBackup),
                 "regression guard: save path must keep deterministic backup copy.");
@@ -936,11 +816,13 @@ namespace ASMLite.Tests.Editor
             Assert.IsTrue(loadDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == legacyBackup && p.name == deterministicSource),
                 "regression guard: load path must remain compatible with legacy mapped backup alias.");
 
-            string deterministicDefault = $"ASMLite_Def_{deterministicSource}";
-            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicDefault && p.name == deterministicBackup),
-                "regression guard: clear path must keep deterministic backup reset wiring.");
-            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicDefault && p.name == legacyBackup),
-                "regression guard: clear path must mirror mapped legacy alias reset wiring.");
+            Assert.AreEqual(4, resetDriver.parameters.Count, "One live destination, two backups and the control reset; no duplicate writes.");
+            Assert.IsTrue(resetDriver.parameters.All(p => p.type == VRC_AvatarParameterDriver.ChangeType.Set));
+            Assert.AreEqual(0f, resetDriver.parameters.Single(p => p.name == deterministicBackup).value,
+                "Clear must reset the deterministic backup.");
+            Assert.AreEqual(0f, resetDriver.parameters.Single(p => p.name == legacyBackup).value,
+                "Clear must reset the legacy backup to the current configured default, not its old saved value.");
+            Assert.AreEqual(0f, resetDriver.parameters.Single(p => p.name == deterministicSource).value);
 
             var report = ASMLiteBuilder.GetLatestLegacyAliasContinuityReport();
             Assert.GreaterOrEqual(report.MappedCount, 1,

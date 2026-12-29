@@ -17,7 +17,7 @@ namespace ASMLite.Editor
     /// Discovery scope: discovery + deterministic naming + serialized field mutation records.
     /// Build-request scope: build-request enrollment callback wiring + delayed restore lifecycle.
     /// </summary>
-    internal static class ASMLiteToggleNameBroker
+    internal static partial class ASMLiteToggleNameBroker
     {
         internal const string GlobalPrefix = "ASM_VF_";
         internal const string DefaultToggleTypeFullName = "VF.Model.Feature.Toggle";
@@ -289,23 +289,19 @@ namespace ASMLite.Editor
                 var candidates = DiscoverEligibleToggleCandidates(descriptor.gameObject);
                 candidateCount += candidates.Count;
 
-                var preReservedNames = BuildPreReservedDescriptorNames(descriptor, out int descriptorReservedCount);
-                preReservedNameCount += descriptorReservedCount;
-
-                string[] plannedNames = PlanDeterministicGlobalNames(
+                var plannedNames = PlanDeterministicGlobalNames(
                     candidates,
-                    preReservedNames,
+                    descriptor,
+                    out int descriptorReservedCount,
                     out int descriptorPreflightAdjustments,
                     out int descriptorCandidateAdjustments);
+                preReservedNameCount += descriptorReservedCount;
                 preflightCollisionAdjustments += descriptorPreflightAdjustments;
                 candidateCollisionAdjustments += descriptorCandidateAdjustments;
 
-                for (int c = 0; c < candidates.Count; c++)
+                foreach (var (candidate, name) in plannedNames)
                 {
-                    var candidate = candidates[c];
-                    string deterministicName = plannedNames[c];
-
-                    if (TryEnrollToggleCandidate(candidate, deterministicName, out var record))
+                    if (TryEnrollToggleCandidate(candidate, name, out var record))
                     {
                         allMutations.Add(record);
                         enrolledCount++;
@@ -630,10 +626,10 @@ namespace ASMLite.Editor
             return result;
         }
 
-        internal static List<VRCExpressionParameters.Parameter> DiscoverAssignedToggleExpressionParameters(GameObject avatarRoot, string toggleTypeFullName = DefaultToggleTypeFullName)
+        internal static List<VRCExpressionParameters.Parameter> DiscoverAssignedToggleExpressionParameters(GameObject avatarRoot, string toggleTypeFullName = DefaultToggleTypeFullName, bool requireAsmLiteScope = true)
         {
             var result = new List<VRCExpressionParameters.Parameter>();
-            if (avatarRoot == null || !HasAsmLiteScope(avatarRoot))
+            if (avatarRoot == null || (requireAsmLiteScope && !HasAsmLiteScope(avatarRoot)))
                 return result;
 
             var toggleType = FindTypeByFullName(toggleTypeFullName);
@@ -657,59 +653,43 @@ namespace ASMLite.Editor
         internal static List<VRCExpressionParameters.Parameter> DiscoverPlannedToggleExpressionParameters(
             GameObject avatarRoot,
             VRCAvatarDescriptor descriptor = null,
-            string toggleTypeFullName = DefaultToggleTypeFullName)
+            string toggleTypeFullName = DefaultToggleTypeFullName,
+            bool requireAsmLiteScope = true)
         {
-            var result = new List<VRCExpressionParameters.Parameter>();
-            if (avatarRoot == null || !HasAsmLiteScope(avatarRoot))
-                return result;
+            if (avatarRoot == null || (requireAsmLiteScope && !HasAsmLiteScope(avatarRoot)))
+                return new List<VRCExpressionParameters.Parameter>();
 
-            var candidates = DiscoverEligibleToggleCandidates(avatarRoot, toggleTypeFullName);
-            if (candidates.Count == 0)
-                return result;
+            var candidates = DiscoverEligibleToggleCandidates(avatarRoot, toggleTypeFullName, requireAsmLiteScope);
+            descriptor ??= avatarRoot.GetComponent<VRCAvatarDescriptor>();
+            return ProjectPlannedToggles(PlanDeterministicGlobalNames(candidates, descriptor, out _, out _, out _));
+        }
 
-            if (descriptor == null)
-                descriptor = avatarRoot.GetComponent<VRCAvatarDescriptor>();
-
-            var preReservedNames = BuildPreReservedDescriptorNames(descriptor, out _);
-            string[] plannedNames = PlanDeterministicGlobalNames(
-                candidates,
-                preReservedNames,
-                out _,
-                out _);
-
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < candidates.Count && i < plannedNames.Length; i++)
+        internal static List<VRCExpressionParameters.Parameter> ProjectPlannedToggles(
+            (ToggleCandidate Candidate, string Name)[] assignments)
+        {
+            var result = new List<VRCExpressionParameters.Parameter>(assignments.Length);
+            foreach (var (candidate, name) in assignments)
             {
-                var candidate = candidates[i];
-                string plannedName = plannedNames[i];
-                if (string.IsNullOrWhiteSpace(plannedName))
-                    continue;
-
-                plannedName = plannedName.Trim();
-                if (!seen.Add(plannedName))
-                    continue;
-
-                var so = new SerializedObject(candidate.Component);
-                result.Add(BuildAssignedExpressionParameter(so, candidate.TogglePropertyPath, plannedName));
+                using var so = new SerializedObject(candidate.Component);
+                result.Add(BuildAssignedExpressionParameter(so, candidate.TogglePropertyPath, name));
             }
-
             return result;
         }
 
-        internal static List<VRCExpressionParameters.Parameter> DiscoverStableFullControllerExpressionParameters(GameObject avatarRoot, string fullControllerTypeFullName = DefaultFullControllerTypeFullName)
+        internal static List<VRCExpressionParameters.Parameter> DiscoverStableFullControllerExpressionParameters(GameObject avatarRoot, string fullControllerTypeFullName = DefaultFullControllerTypeFullName, bool requireAsmLiteScope = true)
         {
-            return DiscoverFullControllerExpressionParameters(avatarRoot, true, fullControllerTypeFullName);
+            return DiscoverFullControllerExpressionParameters(avatarRoot, true, fullControllerTypeFullName, requireAsmLiteScope);
         }
 
-        internal static List<VRCExpressionParameters.Parameter> DiscoverPlannedFullControllerExpressionParameters(GameObject avatarRoot, string fullControllerTypeFullName = DefaultFullControllerTypeFullName)
+        internal static List<VRCExpressionParameters.Parameter> DiscoverPlannedFullControllerExpressionParameters(GameObject avatarRoot, string fullControllerTypeFullName = DefaultFullControllerTypeFullName, bool requireAsmLiteScope = true)
         {
-            return DiscoverFullControllerExpressionParameters(avatarRoot, false, fullControllerTypeFullName);
+            return DiscoverFullControllerExpressionParameters(avatarRoot, false, fullControllerTypeFullName, requireAsmLiteScope);
         }
 
-        private static List<VRCExpressionParameters.Parameter> DiscoverFullControllerExpressionParameters(GameObject avatarRoot, bool requireGlobalPattern, string fullControllerTypeFullName)
+        private static List<VRCExpressionParameters.Parameter> DiscoverFullControllerExpressionParameters(GameObject avatarRoot, bool requireGlobalPattern, string fullControllerTypeFullName, bool requireAsmLiteScope)
         {
             var result = new List<VRCExpressionParameters.Parameter>();
-            if (avatarRoot == null || !HasAsmLiteScope(avatarRoot))
+            if (avatarRoot == null || (requireAsmLiteScope && !HasAsmLiteScope(avatarRoot)))
                 return result;
 
             var fullControllerType = FindTypeByFullName(fullControllerTypeFullName);
@@ -812,145 +792,6 @@ namespace ASMLite.Editor
             return mappings.Count == 0 ? Array.Empty<GlobalParamMapping>() : mappings.ToArray();
         }
 
-        private static string[] PlanDeterministicGlobalNames(
-            IReadOnlyList<ToggleCandidate> candidates,
-            ISet<string> preReservedNames,
-            out int preflightCollisionAdjustments,
-            out int candidateCollisionAdjustments)
-        {
-            preflightCollisionAdjustments = 0;
-            candidateCollisionAdjustments = 0;
-
-            if (candidates == null || candidates.Count == 0)
-                return Array.Empty<string>();
-
-            var groupedByBaseName = new Dictionary<string, List<PlannedCandidateAssignment>>(StringComparer.Ordinal);
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                var candidate = candidates[i];
-                string baseName = BuildDeterministicBaseName(candidate.MenuPathHint, candidate.ObjectPath);
-                string tieBreakKey = BuildStableCollisionTieBreakKey(candidate);
-                int tieBreakComponentId = candidate.Component != null ? candidate.Component.GetInstanceID() : 0;
-
-                var planned = new PlannedCandidateAssignment(i, baseName, tieBreakKey, tieBreakComponentId);
-                if (!groupedByBaseName.TryGetValue(baseName, out var group))
-                {
-                    group = new List<PlannedCandidateAssignment>();
-                    groupedByBaseName.Add(baseName, group);
-                }
-
-                group.Add(planned);
-            }
-
-            var occupiedNames = preReservedNames != null
-                ? new HashSet<string>(preReservedNames, StringComparer.Ordinal)
-                : new HashSet<string>(StringComparer.Ordinal);
-
-            var orderedBaseNames = new List<string>(groupedByBaseName.Keys);
-            orderedBaseNames.Sort(StringComparer.Ordinal);
-
-            var assignedNames = new string[candidates.Count];
-            for (int baseIndex = 0; baseIndex < orderedBaseNames.Count; baseIndex++)
-            {
-                string baseName = orderedBaseNames[baseIndex];
-                var group = groupedByBaseName[baseName];
-                group.Sort(ComparePlannedCandidateAssignments);
-
-                for (int rank = 0; rank < group.Count; rank++)
-                {
-                    var planned = group[rank];
-                    string preferredName = rank == 0
-                        ? planned.BaseName
-                        : $"{planned.BaseName}_{rank + 2}";
-
-                    if (rank > 0)
-                        candidateCollisionAdjustments++;
-
-                    int nextSuffix = rank == 0 ? 2 : rank + 3;
-                    string assignedName = preferredName;
-                    while (!occupiedNames.Add(assignedName))
-                    {
-                        if (preReservedNames != null && preReservedNames.Contains(assignedName))
-                            preflightCollisionAdjustments++;
-                        else
-                            candidateCollisionAdjustments++;
-
-                        assignedName = $"{planned.BaseName}_{nextSuffix}";
-                        nextSuffix++;
-                    }
-
-                    assignedNames[planned.OriginalIndex] = assignedName;
-                }
-            }
-
-            return assignedNames;
-        }
-
-        private static int ComparePlannedCandidateAssignments(PlannedCandidateAssignment left, PlannedCandidateAssignment right)
-        {
-            int tieBreakComparison = string.Compare(left.TieBreakKey, right.TieBreakKey, StringComparison.Ordinal);
-            if (tieBreakComparison != 0)
-                return tieBreakComparison;
-
-            int componentComparison = left.TieBreakComponentId.CompareTo(right.TieBreakComponentId);
-            if (componentComparison != 0)
-                return componentComparison;
-
-            return left.OriginalIndex.CompareTo(right.OriginalIndex);
-        }
-
-        private static string BuildDeterministicBaseName(string menuPath, string objectPath)
-        {
-            string sanitizedMenuPath = SanitizePathToken(menuPath);
-            string sanitizedObjectPath = SanitizePathToken(objectPath);
-            return $"{GlobalPrefix}{sanitizedMenuPath}__{sanitizedObjectPath}";
-        }
-
-        private static string BuildStableCollisionTieBreakKey(ToggleCandidate candidate)
-        {
-            string menuPath = candidate.MenuPathHint ?? string.Empty;
-            string objectPath = candidate.ObjectPath ?? string.Empty;
-            string togglePropertyPath = candidate.TogglePropertyPath ?? string.Empty;
-            return string.Concat(menuPath, "\u001F", objectPath, "\u001F", togglePropertyPath);
-        }
-
-        private static HashSet<string> BuildPreReservedDescriptorNames(VRCAvatarDescriptor descriptor, out int reservedCount)
-        {
-            reservedCount = 0;
-            var reservedNames = new HashSet<string>(StringComparer.Ordinal);
-
-            if (descriptor == null)
-                return reservedNames;
-
-            try
-            {
-                var expressionParameters = descriptor.expressionParameters;
-                var parameters = expressionParameters != null ? expressionParameters.parameters : null;
-                if (parameters == null)
-                    return reservedNames;
-
-                for (int i = 0; i < parameters.Length; i++)
-                {
-                    var parameter = parameters[i];
-                    string parameterName = parameter != null ? parameter.name : null;
-                    if (string.IsNullOrWhiteSpace(parameterName))
-                        continue;
-
-                    if (reservedNames.Add(parameterName))
-                        reservedCount++;
-                }
-            }
-            catch (Exception ex)
-            {
-                reservedNames.Clear();
-                reservedCount = 0;
-                string descriptorName = descriptor.gameObject != null ? descriptor.gameObject.name : "<null-avatar>";
-                Debug.LogWarning($"[ASM-Lite] Toggle broker preflight namespace scan failed for avatar '{descriptorName}'. Falling back to zero reserved names. ({ex.GetType().Name}: {ex.Message})");
-            }
-
-            return reservedNames;
-        }
-
         internal static bool TryEnrollToggleCandidate(ToggleCandidate candidate, string globalName, out ToggleMutationRecord record)
         {
             record = default;
@@ -964,7 +805,7 @@ namespace ASMLite.Editor
                 return false;
             }
 
-            var so = new SerializedObject(candidate.Component);
+            using var so = new SerializedObject(candidate.Component);
             if (!TryResolveToggleProperties(so, candidate.TogglePropertyPath, out var useGlobalProp, out var globalParamProp))
                 return false;
 
@@ -976,7 +817,7 @@ namespace ASMLite.Editor
             so.ApplyModifiedPropertiesWithoutUndo();
             EditorUtility.SetDirty(candidate.Component);
 
-            var readBack = new SerializedObject(candidate.Component);
+            using var readBack = new SerializedObject(candidate.Component);
             if (!TryResolveToggleProperties(readBack, candidate.TogglePropertyPath, out var useGlobalVerify, out var globalParamVerify))
             {
                 Debug.LogWarning($"[ASM-Lite] Toggle broker could not verify enrollment on '{candidate.ObjectPath}'. Mutation was not persisted.");
@@ -999,191 +840,13 @@ namespace ASMLite.Editor
             return true;
         }
 
-        private static bool TryRestoreMutationRecord(ToggleMutationRecord record)
-        {
-            if (record.ComponentInstanceId == 0)
-                return false;
-
-            var component = EditorUtility.InstanceIDToObject(record.ComponentInstanceId) as Component;
-            if (component == null)
-                return false;
-
-            var so = new SerializedObject(component);
-            if (!TryResolveToggleProperties(so, record.TogglePropertyPath, out var useGlobalProp, out var globalParamProp))
-                return false;
-
-            useGlobalProp.boolValue = record.OriginalUseGlobalParam;
-            globalParamProp.stringValue = record.OriginalGlobalParam ?? string.Empty;
-            so.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(component);
-
-            return true;
-        }
-
-        internal static void QueueStartupRestoreForEditorLoad()
-        {
-            TryQueueStartupRestore();
-        }
-
-        private static bool TryQueueStartupRestore()
-        {
-            if (!HasPendingRestoreState())
-                return false;
-
-            if (s_startupRestoreQueued)
-                return false;
-
-            s_startupRestoreQueued = true;
-            EditorApplication.delayCall += OnStartupRestore;
-            return true;
-        }
-
-        private static void OnStartupRestore()
-        {
-            ExecuteStartupRestoreAttempt();
-        }
-
-        private static RestoreReport ExecuteStartupRestoreAttempt()
-        {
-            s_startupRestoreQueued = false;
-
-            try
-            {
-                var toggleRestore = RestorePendingMutations(warnOnNoData: false);
-                var fullControllerRestore = RestorePendingFullControllerGlobalMutations(warnOnNoData: false);
-                var restore = new RestoreReport(
-                    toggleRestore.RestoredCount + fullControllerRestore.RestoredCount,
-                    toggleRestore.UnresolvedCount + fullControllerRestore.UnresolvedCount,
-                    toggleRestore.MalformedPayload || fullControllerRestore.MalformedPayload);
-                if (restore.MalformedPayload)
-                {
-                    Debug.LogWarning("[ASM-Lite] Toggle broker startup restore skipped malformed payload and cleared stale restore state.");
-                }
-                else if (restore.RestoredCount == 0 && restore.UnresolvedCount == 0)
-                {
-                    Debug.Log("[ASM-Lite] Toggle broker startup restore no-op: no pending restore state was found.");
-                }
-                else
-                {
-                    Debug.Log($"[ASM-Lite] Toggle broker startup restore complete: restored={restore.RestoredCount}, unresolved={restore.UnresolvedCount}.");
-                }
-
-                return restore;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogWarning($"[ASM-Lite] Toggle broker startup restore failed and left pending state for next enrollment cleanup. ({ex.GetType().Name}: {ex.Message})");
-                return new RestoreReport(0, 0, malformedPayload: false);
-            }
-        }
-
-        private static void QueueDelayedRestore()
-        {
-            if (s_restoreDelayQueued)
-                return;
-
-            s_restoreDelayQueued = true;
-            EditorApplication.delayCall += OnDelayedRestore;
-        }
-
-        private static void CancelDelayedRestoreQueue()
-        {
-            if (!s_restoreDelayQueued)
-                return;
-
-            EditorApplication.delayCall -= OnDelayedRestore;
-            s_restoreDelayQueued = false;
-        }
-
-        private static void OnDelayedRestore()
-        {
-            s_restoreDelayQueued = false;
-            RestorePendingMutations(warnOnNoData: false);
-            RestorePendingFullControllerGlobalMutations(warnOnNoData: false);
-        }
-
-        private static void PersistPendingRestoreRecords(List<ToggleMutationRecord> records)
-        {
-            string payload = SerializeMutationRecords(records);
-            if (string.IsNullOrEmpty(payload))
-            {
-                SessionState.EraseString(SessionRestoreKey);
-                return;
-            }
-
-            SessionState.SetString(SessionRestoreKey, payload);
-        }
-
-        private static string SerializeMutationRecords(List<ToggleMutationRecord> records)
-        {
-            if (records == null || records.Count == 0)
-                return string.Empty;
-
-            var sb = new StringBuilder();
-            sb.Append("{\"entries\":[");
-            for (int i = 0; i < records.Count; i++)
-            {
-                if (i > 0)
-                    sb.Append(',');
-
-                var record = records[i];
-                sb.Append('{')
-                    .Append("\"componentInstanceId\":").Append(record.ComponentInstanceId).Append(',')
-                    .Append("\"objectPath\":\"").Append(EscapeJson(record.ObjectPath)).Append("\",")
-                    .Append("\"togglePropertyPath\":\"").Append(EscapeJson(record.TogglePropertyPath)).Append("\",")
-                    .Append("\"originalUseGlobalParam\":").Append(record.OriginalUseGlobalParam ? "true" : "false").Append(',')
-                    .Append("\"originalGlobalParam\":\"").Append(EscapeJson(record.OriginalGlobalParam)).Append("\",")
-                    .Append("\"assignedGlobalParam\":\"").Append(EscapeJson(record.AssignedGlobalParam)).Append("\"")
-                    .Append('}');
-            }
-
-            sb.Append("]}");
-            return sb.ToString();
-        }
-
-        private static bool TryDeserializeMutationRecords(string payload, out List<ToggleMutationRecord> records)
-        {
-            records = new List<ToggleMutationRecord>();
-
-            if (string.IsNullOrWhiteSpace(payload))
-                return false;
-
-            MatchCollection matches = s_restoreEntryRegex.Matches(payload);
-            if (matches.Count == 0)
-                return false;
-
-            for (int i = 0; i < matches.Count; i++)
-            {
-                var match = matches[i];
-                if (!match.Success)
-                    continue;
-
-                if (!int.TryParse(match.Groups["id"].Value, out int componentInstanceId) || componentInstanceId == 0)
-                    continue;
-
-                string togglePropertyPath = UnescapeJson(match.Groups["togglePath"].Value);
-                if (string.IsNullOrEmpty(togglePropertyPath))
-                    continue;
-
-                records.Add(new ToggleMutationRecord(
-                    componentInstanceId,
-                    UnescapeJson(match.Groups["objectPath"].Value),
-                    togglePropertyPath,
-                    string.Equals(match.Groups["useGlobal"].Value, "true", StringComparison.Ordinal),
-                    UnescapeJson(match.Groups["originalGlobal"].Value),
-                    UnescapeJson(match.Groups["assignedGlobal"].Value)));
-            }
-
-            return records.Count > 0;
-        }
-
         private static void CollectAssignedGlobalsForComponent(Component component, Type toggleType, List<string> result, HashSet<string> seen)
         {
             if (component == null || toggleType == null || result == null || seen == null)
                 return;
 
-            var so = new SerializedObject(component);
-            var iterator = so.GetIterator();
+            using var so = new SerializedObject(component);
+            using var iterator = so.GetIterator();
             if (!iterator.NextVisible(true))
                 return;
 
@@ -1220,8 +883,8 @@ namespace ASMLite.Editor
             if (component == null || fullControllerType == null || result == null || seen == null)
                 return;
 
-            var so = new SerializedObject(component);
-            var iterator = so.GetIterator();
+            using var so = new SerializedObject(component);
+            using var iterator = so.GetIterator();
             if (!iterator.NextVisible(true))
                 return;
 
@@ -1253,8 +916,8 @@ namespace ASMLite.Editor
             if (component == null || fullControllerType == null || restoreEntries == null)
                 return;
 
-            var so = new SerializedObject(component);
-            var iterator = so.GetIterator();
+            using var so = new SerializedObject(component);
+            using var iterator = so.GetIterator();
             if (!iterator.NextVisible(true))
                 return;
 
@@ -1366,7 +1029,6 @@ namespace ASMLite.Editor
                 if (string.IsNullOrWhiteSpace(name))
                     continue;
 
-                name = name.Trim();
                 if (ASMLiteGeneratedOwnershipPolicy.IsGeneratedRuntimeName(name))
                     continue;
                 if (!IsBackableExpressionParameter(parameter))
@@ -1430,7 +1092,6 @@ namespace ASMLite.Editor
                 if (string.IsNullOrWhiteSpace(name))
                     continue;
 
-                name = name.Trim();
                 if (!IsBackableExpressionParameter(parameter))
                     continue;
                 if (ASMLiteGeneratedOwnershipPolicy.IsGeneratedRuntimeName(name))
@@ -1457,11 +1118,16 @@ namespace ASMLite.Editor
             if (so == null || string.IsNullOrEmpty(wrapperPath))
                 return null;
 
-            var objRef = so.FindProperty(wrapperPath + ".objRef");
-            if (objRef != null && objRef.propertyType == SerializedPropertyType.ObjectReference)
-                return objRef.objectReferenceValue as VRCExpressionParameters;
+            var objRef = so.FindProperty(wrapperPath + ".objRef") ?? so.FindProperty(wrapperPath);
+            if (objRef?.propertyType == SerializedPropertyType.ObjectReference
+                && objRef.objectReferenceValue is VRCExpressionParameters asset)
+                return asset;
 
-            return null;
+            var id = so.FindProperty(wrapperPath + ".id");
+            if (id?.propertyType != SerializedPropertyType.String || string.IsNullOrWhiteSpace(id.stringValue))
+                return null;
+            string path = id.stringValue;
+            return AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(path.Substring(path.IndexOf('|') + 1).Trim());
         }
 
         private static bool IsStableFullControllerParameterName(
@@ -1544,45 +1210,13 @@ namespace ASMLite.Editor
             }
         }
 
-        private static void PersistPendingFullControllerGlobalRestoreRecords(List<FullControllerGlobalRestoreEntry> records)
-        {
-            if (records == null || records.Count == 0)
-            {
-                SessionState.EraseString(FullControllerGlobalRestoreKey);
-                return;
-            }
-
-            var payload = new FullControllerGlobalRestorePayload { entries = records.ToArray() };
-            SessionState.SetString(FullControllerGlobalRestoreKey, JsonUtility.ToJson(payload));
-        }
-
-        private static bool TryRestoreFullControllerGlobalMutation(FullControllerGlobalRestoreEntry entry)
-        {
-            if (entry == null || entry.componentInstanceId == 0 || string.IsNullOrEmpty(entry.fullControllerPropertyPath))
-                return false;
-
-            var component = EditorUtility.InstanceIDToObject(entry.componentInstanceId) as Component;
-            if (component == null)
-                return false;
-
-            var so = new SerializedObject(component);
-            var globalParamsProperty = so.FindProperty(entry.fullControllerPropertyPath + ".globalParams");
-            if (globalParamsProperty == null || !globalParamsProperty.isArray)
-                return false;
-
-            WriteStringArray(globalParamsProperty, entry.originalGlobalParams ?? Array.Empty<string>());
-            so.ApplyModifiedPropertiesWithoutUndo();
-            EditorUtility.SetDirty(component);
-            return true;
-        }
-
         private static void CollectAssignedExpressionParametersForComponent(Component component, Type toggleType, List<VRCExpressionParameters.Parameter> result, HashSet<string> seen)
         {
             if (component == null || toggleType == null || result == null || seen == null)
                 return;
 
-            var so = new SerializedObject(component);
-            var iterator = so.GetIterator();
+            using var so = new SerializedObject(component);
+            using var iterator = so.GetIterator();
             if (!iterator.NextVisible(true))
                 return;
 
@@ -1609,7 +1243,6 @@ namespace ASMLite.Editor
                 if (string.IsNullOrWhiteSpace(globalParam))
                     continue;
 
-                globalParam = globalParam.Trim();
                 if (!seen.Add(globalParam))
                     continue;
 
@@ -1648,8 +1281,8 @@ namespace ASMLite.Editor
 
         private static void CollectCandidatesForComponent(Component component, Transform avatarRoot, Type toggleType, List<ToggleCandidate> result)
         {
-            var so = new SerializedObject(component);
-            var iterator = so.GetIterator();
+            using var so = new SerializedObject(component);
+            using var iterator = so.GetIterator();
             if (!iterator.NextVisible(true))
                 return;
 
@@ -1789,83 +1422,6 @@ namespace ASMLite.Editor
                 default:
                     return fallback;
             }
-        }
-
-        private static string EscapeJson(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return string.Empty;
-
-            var sb = new StringBuilder(value.Length + 8);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                switch (c)
-                {
-                    case '\\':
-                        sb.Append("\\\\");
-                        break;
-                    case '"':
-                        sb.Append("\\\"");
-                        break;
-                    case '\n':
-                        sb.Append("\\n");
-                        break;
-                    case '\r':
-                        sb.Append("\\r");
-                        break;
-                    case '\t':
-                        sb.Append("\\t");
-                        break;
-                    default:
-                        sb.Append(c);
-                        break;
-                }
-            }
-
-            return sb.ToString();
-        }
-
-        private static string UnescapeJson(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-                return string.Empty;
-
-            var sb = new StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                if (c != '\\' || i == value.Length - 1)
-                {
-                    sb.Append(c);
-                    continue;
-                }
-
-                char next = value[++i];
-                switch (next)
-                {
-                    case '\\':
-                        sb.Append('\\');
-                        break;
-                    case '"':
-                        sb.Append('"');
-                        break;
-                    case 'n':
-                        sb.Append('\n');
-                        break;
-                    case 'r':
-                        sb.Append('\r');
-                        break;
-                    case 't':
-                        sb.Append('\t');
-                        break;
-                    default:
-                        sb.Append(next);
-                        break;
-                }
-            }
-
-            return sb.ToString();
         }
 
         private static string BuildSceneObjectPath(Transform current, Transform root)

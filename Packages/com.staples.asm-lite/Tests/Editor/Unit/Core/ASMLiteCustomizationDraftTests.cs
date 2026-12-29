@@ -41,7 +41,7 @@ namespace ASMLite.Tests.Editor
             _component.useCustomInstallPath = true;
             _component.customInstallPath = "  Folder\\Sub  ";
             _component.useParameterExclusions = true;
-            _component.excludedParameterNames = new[] { " Hat ", "", "Hat", " Mood " };
+            _component.excludedParameterNames = new[] { " Mode ", "", "Mode", " \t ", " Mode ", "Eyes/Tint", "Eyes//Tint", "Eyes\\Tint" };
 
             var draft = ASMLite.Editor.ASMLiteCustomizationDraft.CaptureFromComponent(_component);
             var snapshot = draft.ToComponentSnapshot();
@@ -54,7 +54,7 @@ namespace ASMLite.Tests.Editor
             CollectionAssert.AreEqual(new[] { "One", string.Empty, "Three", "Four" }, snapshot.CustomPresetNames);
             Assert.AreEqual("Save Me", snapshot.CustomSaveLabel);
             Assert.AreEqual("Folder/Sub", snapshot.CustomInstallPath);
-            CollectionAssert.AreEqual(new[] { "Hat", "Mood" }, snapshot.ExcludedParameterNames);
+            CollectionAssert.AreEqual(new[] { " Mode ", "Mode", "Eyes/Tint", "Eyes//Tint", "Eyes\\Tint" }, snapshot.ExcludedParameterNames);
             CollectionAssert.AreEqual(snapshot.CustomPresetNames, pending.PresetNamesBySlot);
             CollectionAssert.AreEqual(snapshot.ExcludedParameterNames, pending.ExcludedParameterNames);
         }
@@ -71,7 +71,7 @@ namespace ASMLite.Tests.Editor
             draft.SetPresetNames(new[] { " A ", "B", null, " D ", " E " }, clearLegacyFormat: true);
             draft.SetActionLabels(" Save ", " Load ", " Clear ", " Confirm ");
             draft.SetInstallPathState(useCustomInstallPath: true, customInstallPath: "  Menus\\ASM  ");
-            draft.SetParameterExclusions(useParameterExclusions: true, excludedParameterNames: new[] { "Beta", " Alpha ", "Beta" });
+            draft.SetParameterExclusions(true, new[] { "Beta//Param", " Alpha ", "Alpha", null, "Beta/Param", "Beta//Param" });
 
             var migration = draft.ToComponentSnapshot();
             var pending = draft.ToPendingSnapshot(selectedAvatar: null);
@@ -95,7 +95,11 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual("Save", pending.SaveLabel);
             Assert.AreEqual("Menus/ASM", automation.CustomInstallPath);
             Assert.AreEqual("Menus/ASM", automation.EffectiveInstallPath);
-            CollectionAssert.AreEqual(new[] { "Beta", "Alpha" }, automation.ExcludedParameterNames);
+            string[] expectedExclusions = { "Beta//Param", " Alpha ", "Alpha", "Beta/Param" };
+            CollectionAssert.AreEqual(expectedExclusions, automation.ExcludedParameterNames);
+            CollectionAssert.AreEqual(expectedExclusions, pending.ExcludedParameterNames);
+            Assert.IsTrue(draft.ApplyToComponent(_component, new CountingApplyAdapter(), "Attach Draft"));
+            CollectionAssert.AreEqual(expectedExclusions, _component.excludedParameterNames);
         }
 
         [Test]
@@ -189,6 +193,23 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(1, adapter.DirtyObjects);
             Assert.AreEqual(4, _component.slotCount);
             CollectionAssert.AreEqual(new[] { "One", "Two", "Three", "Four" }, _component.customPresetNames);
+
+            var names = new[] { "One", "Two", "Three", "Four" };
+            var icons = new[] { Texture2D.whiteTexture, null };
+            unchanged.CustomPresetNames = names;
+            unchanged.CustomIcons = icons;
+            names[0] = "Changed";
+            icons[0] = null;
+            Assert.AreEqual("One", unchanged.CustomPresetNames[0], "Draft names must not alias the input array.");
+            Assert.AreSame(Texture2D.whiteTexture, unchanged.CustomIcons[0], "Draft icons must not alias the input array.");
+
+            unchanged.RefreshFromComponent(_component);
+            unchanged.CustomPresetNames = new[] { "one", "Two", "Three", "Four" };
+            Assert.IsTrue(unchanged.HasDiffAgainst(_component), "Preset name comparison must remain ordinal and case-sensitive.");
+            unchanged.CustomPresetNames = null;
+            unchanged.CustomIcons = null;
+            CollectionAssert.IsEmpty(unchanged.CustomPresetNames);
+            CollectionAssert.IsEmpty(unchanged.CustomIcons);
         }
 
         private sealed class CountingApplyAdapter : ASMLite.Editor.ASMLiteCustomizationDraft.IApplyAdapter

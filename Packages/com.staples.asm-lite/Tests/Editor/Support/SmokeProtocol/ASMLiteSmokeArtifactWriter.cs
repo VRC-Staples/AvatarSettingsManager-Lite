@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 
 namespace ASMLite.Tests.Editor
 {
@@ -15,33 +14,34 @@ namespace ASMLite.Tests.Editor
             _makeSessionRelativePath = makeSessionRelativePath ?? throw new InvalidOperationException("Session-relative path resolver is required.");
         }
 
-        internal ASMLiteSmokeArtifactReferences PrepareRunArtifacts(
-            int runOrdinal,
-            string suiteId,
-            IEnumerable<ASMLiteSmokeProtocolEvent> runEvents,
-            string nunitXml,
-            bool writeFailureArtifact)
+        internal ASMLiteSmokeArtifactReferences GetRunArtifactReferences(int runOrdinal, string suiteId, bool hasFailure)
         {
-            string runDirectoryPath = _paths.GetRunDirectoryPath(runOrdinal, suiteId);
-            Directory.CreateDirectory(runDirectoryPath);
-
-            string resultPath = _paths.GetResultPath(runOrdinal, suiteId);
-            string failurePath = _paths.GetFailurePath(runOrdinal, suiteId);
-            string eventsSlicePath = _paths.GetEventsSlicePath(runOrdinal, suiteId);
-            string nunitPath = _paths.GetNUnitPath(runOrdinal, suiteId);
-
-            string sliceNdjson = ASMLiteSmokeProtocol.ToNdjson(runEvents ?? Array.Empty<ASMLiteSmokeProtocolEvent>());
-            ASMLiteSmokeAtomicFileIo.WriteJsonAtomically(eventsSlicePath, sliceNdjson);
-            ASMLiteSmokeAtomicFileIo.WriteJsonAtomically(nunitPath, nunitXml ?? string.Empty);
-
             return new ASMLiteSmokeArtifactReferences
             {
-                resultPath = _makeSessionRelativePath(resultPath),
-                failurePath = writeFailureArtifact ? _makeSessionRelativePath(failurePath) : string.Empty,
-                eventsSlicePath = _makeSessionRelativePath(eventsSlicePath),
-                nunitPath = _makeSessionRelativePath(nunitPath),
+                resultPath = _makeSessionRelativePath(_paths.GetResultPath(runOrdinal, suiteId)),
+                failurePath = hasFailure ? _makeSessionRelativePath(_paths.GetFailurePath(runOrdinal, suiteId)) : string.Empty,
+                eventsSlicePath = _makeSessionRelativePath(_paths.GetEventsSlicePath(runOrdinal, suiteId)),
+                nunitPath = _makeSessionRelativePath(_paths.GetNUnitPath(runOrdinal, suiteId)),
                 debugSummaryPath = string.Empty
             };
+        }
+
+        internal void PublishRunArtifacts(
+            int runOrdinal,
+            IEnumerable<ASMLiteSmokeProtocolEvent> runEvents,
+            string nunitXml,
+            ASMLiteSmokeRunResultDocument result,
+            ASMLiteSmokeFailureDocument failure)
+        {
+            string suiteId = result.suiteId;
+            _paths.CreateRunDirectory(runOrdinal, suiteId);
+            ASMLiteSmokeAtomicFileIo.WriteNewAtomically(_paths.GetEventsSlicePath(runOrdinal, suiteId), ASMLiteSmokeProtocol.ToNdjson(runEvents));
+            ASMLiteSmokeAtomicFileIo.WriteNewAtomically(_paths.GetNUnitPath(runOrdinal, suiteId), nunitXml);
+            if (failure != null)
+                ASMLiteSmokeArtifactPaths.WriteFailureDocumentAtomically(_paths.GetFailurePath(runOrdinal, suiteId), failure, true);
+
+            // Readers discover a completed run through result.json.
+            ASMLiteSmokeArtifactPaths.WriteResultDocumentAtomically(_paths.GetResultPath(runOrdinal, suiteId), result, true);
         }
     }
 }
