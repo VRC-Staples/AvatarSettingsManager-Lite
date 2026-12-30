@@ -5,18 +5,17 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Security;
 using System.Text;
 using ASMLite.Editor;
 using ASMLite.Tests.PlayMode;
 using UnityEditor;
-using UnityEditor.Animations;
 using UnityEditor.SceneManagement;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDK3.Avatars.ScriptableObjects;
-using VRC.SDKBase;
 
 namespace ASMLite.Tests.Editor
 {
@@ -118,6 +117,7 @@ namespace ASMLite.Tests.Editor
 
     internal interface IASMLiteSmokeOverlayHostRuntime
     {
+        bool AdmitSetupFixtureRecovery(out string detail);
         string GetActiveScenePath();
         void OpenScene(string scenePath);
         VRCAvatarDescriptor FindAvatarByName(string avatarName);
@@ -149,6 +149,7 @@ namespace ASMLite.Tests.Editor
         void StopConsoleErrorCapture();
         int GetConsoleErrorCheckpoint();
         bool TryGetConsoleErrorsSince(int checkpoint, out string detail, out string stackTrace);
+        void RequireSafeSceneReplacement();
         void ExitEditorWithoutSaving(int exitCode);
     }
 
@@ -582,8 +583,14 @@ namespace ASMLite.Tests.Editor
             return SceneManager.GetActiveScene().path ?? string.Empty;
         }
 
+        public bool AdmitSetupFixtureRecovery(out string detail)
+        {
+            return ASMLiteSmokeSetupFixtureService.CheckRecoveryAdmission(out detail);
+        }
+
         public void OpenScene(string scenePath)
         {
+            RequireSafeSceneReplacement();
             EditorSceneManager.OpenScene(scenePath);
         }
 
@@ -866,22 +873,35 @@ namespace ASMLite.Tests.Editor
                     }
 
                     case "add-prefab":
+                    {
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
-                        window.AddPrefabForAutomation();
+                        var avatar = window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar;
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(avatar, out detail))
+                            return false;
+                        _fixtureService.RunWithFixturePrefabCapture(avatar, window.AddPrefabForAutomation);
                         detail = "ASM-Lite prefab added.";
                         return true;
+                    }
 
                     case "rebuild":
+                    {
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
-                        window.RebuildForAutomation();
+                        var avatar = window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar;
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(avatar, out detail))
+                            return false;
+                        _fixtureService.RunWithFixturePrefabCapture(avatar, window.RebuildForAutomation);
                         detail = "Rebuild completed.";
                         return true;
+                    }
 
                     case "vendorize":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
                         window.VendorizeForAutomation();
                         detail = "Vendorize completed.";
                         return true;
@@ -889,23 +909,27 @@ namespace ASMLite.Tests.Editor
                     case "detach":
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
-                        window.DetachForAutomation();
-                        detail = "Detach completed.";
-                        return true;
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(
+                            window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar, out detail))
+                            return false;
+                        bool detached = window.DetachForAutomation();
+                        detail = detached ? "Detach completed." : "Detach failed. Check the avatar installation and editor diagnostics.";
+                        return detached;
 
                     case "lifecycle-hygiene-cleanup":
-                        window = ASMLiteWindow.OpenForAutomation();
-                        SelectAvatarIfFound(window, avatarName);
-                        window.ReturnToPackageManagedForAutomation();
-                        detail = "Hygiene cleanup completed: known ASM-Lite lifecycle state returned to package-managed baseline.";
-                        return true;
-
                     case "return-to-package-managed":
+                    {
                         window = ASMLiteWindow.OpenForAutomation();
                         SelectAvatarIfFound(window, avatarName);
-                        window.ReturnToPackageManagedForAutomation();
-                        detail = "Return-to-package-managed completed.";
+                        var avatar = window.GetPendingCustomizationSnapshotForTesting().SelectedAvatar;
+                        if (!_fixtureService.CaptureGeneratedGraphFootprint(avatar, out detail))
+                            return false;
+                        _fixtureService.RunWithFixturePrefabCapture(avatar, window.ReturnToPackageManagedForAutomation);
+                        detail = normalizedAction == "lifecycle-hygiene-cleanup"
+                            ? "Hygiene cleanup completed: known ASM-Lite lifecycle state returned to package-managed baseline."
+                            : "Return-to-package-managed completed.";
                         return true;
+                    }
 
                     case "assert-primary-action":
                     {
@@ -1025,7 +1049,6 @@ namespace ASMLite.Tests.Editor
             var details = new List<string>();
 
             CloseAutomationWindowIfOpen();
-            Selection.activeObject = null;
             if (_fixtureService.Reset(out string resetDetail))
                 details.Add(resetDetail);
             else
@@ -1666,25 +1689,22 @@ namespace ASMLite.Tests.Editor
                     return false;
                 }
 
-                var harnessController = ResolveAv3SaveLoadHarnessAnimatorController(avatar);
-                var savedParameters = SelectStableDirectWriteAv3SaveLoadHarnessSavedParameters(
-                    avatar.expressionParameters,
-                    harnessController,
+                if (!ASMLiteSmokeAv3Preflight.TryPrepare(
+                    avatar,
+                    allowProcessedGraph: EditorApplication.isPlaying,
                     maxSampleCount: 6,
-                    out string[] excludedAnimatorDrivenParameters);
-                if (savedParameters.Length == 0)
+                    out var savedParameters,
+                    out string[] excludedAnimatorDrivenParameters,
+                    out detail))
                 {
-                    detail = $"review-required: AV3 save/load harness found no stable direct-write saved Bool/Int/Float parameters on avatar '{normalizedAvatarName}'.";
                     return false;
                 }
 
-                if (!TryAssertAv3SaveLoadGeneratedCoverage(savedParameters, out detail))
-                    return false;
-
-                var unsavedParameters = SelectAv3SaveLoadHarnessParameters(avatar.expressionParameters, saved: false, maxCount: 3);
+                // This suite disables custom exclusions. Unsaved-preservation belongs to the separate fixture.
+                ASMLiteAv3RuntimeBridge.EnsureEmulatorControlObject();
                 var harness = new ASMLiteAv3SaveLoadHarness(
-                    savedParameters.Select(ToAv3SaveLoadDescriptor).ToArray(),
-                    unsavedParameters.Select(ToAv3SaveLoadDescriptor).ToArray());
+                    savedParameters.Select(parameter => ASMLiteAv3SaveLoadHarness.Descriptor(parameter.name, parameter.valueType)).ToArray(),
+                    Array.Empty<ASMLiteAv3ParameterDescriptor>());
 
                 _av3SaveLoadHarnessEnumerator = new ASMLiteSmokeCoroutineDriver(
                     harness.RunCoreInvariant(avatar.gameObject, 0xA5A50014u));
@@ -1692,7 +1712,7 @@ namespace ASMLite.Tests.Editor
                 _av3SaveLoadHarnessHasResult = false;
                 _av3SaveLoadHarnessSucceeded = false;
                 _av3SaveLoadHarnessAvatarName = normalizedAvatarName;
-                _av3SaveLoadHarnessDetail = $"AV3 save/load harness started for avatar '{normalizedAvatarName}' savedSubset=[{string.Join(", ", savedParameters.Select(parameter => parameter.name))}] unsavedSubset=[{string.Join(", ", unsavedParameters.Select(parameter => parameter.name))}] animatorDrivenExcluded=[{string.Join(", ", excludedAnimatorDrivenParameters)}].";
+                _av3SaveLoadHarnessDetail = $"AV3 save/load harness started for avatar '{normalizedAvatarName}' savedSubset=[{string.Join(", ", savedParameters.Select(parameter => parameter.name))}] unsavedSubset=[] (no exclusions configured) animatorDrivenExcluded=[{string.Join(", ", excludedAnimatorDrivenParameters)}].";
                 _av3SaveLoadHarnessStackTrace = string.Empty;
             }
 
@@ -1749,435 +1769,6 @@ namespace ASMLite.Tests.Editor
             _av3SaveLoadHarnessDetail = string.Empty;
             _av3SaveLoadHarnessStackTrace = string.Empty;
             _av3SaveLoadHarnessAvatarName = string.Empty;
-        }
-
-        internal static VRCExpressionParameters.Parameter[] SelectStableDirectWriteAv3SaveLoadHarnessSavedParameters(
-            VRCExpressionParameters expressionParameters,
-            AnimatorController controller,
-            int maxSampleCount,
-            out string[] excludedAnimatorDrivenParameters)
-        {
-            excludedAnimatorDrivenParameters = Array.Empty<string>();
-            var candidates = EnumerateDistinctSupportedAv3SaveLoadHarnessParameters(expressionParameters, saved: true).ToArray();
-            if (candidates.Length == 0)
-                return Array.Empty<VRCExpressionParameters.Parameter>();
-
-            var stableCandidates = candidates;
-            if (controller != null)
-            {
-                var targetNames = new HashSet<string>(candidates.Select(parameter => parameter.name), StringComparer.Ordinal);
-                var externallyDrivenNames = CollectExternallyAnimatorDrivenParameterNames(controller, targetNames);
-                if (externallyDrivenNames.Count > 0)
-                {
-                    excludedAnimatorDrivenParameters = candidates
-                        .Where(parameter => externallyDrivenNames.Contains(parameter.name))
-                        .Select(parameter => parameter.name)
-                        .ToArray();
-                    stableCandidates = candidates
-                        .Where(parameter => !externallyDrivenNames.Contains(parameter.name))
-                        .ToArray();
-                }
-            }
-
-            return SelectAv3SaveLoadHarnessSavedParameters(stableCandidates, maxSampleCount);
-        }
-
-        internal static VRCExpressionParameters.Parameter[] SelectAv3SaveLoadHarnessSavedParameters(
-            VRCExpressionParameters expressionParameters,
-            int maxSampleCount)
-        {
-            return SelectAv3SaveLoadHarnessSavedParameters(
-                EnumerateDistinctSupportedAv3SaveLoadHarnessParameters(expressionParameters, saved: true),
-                maxSampleCount);
-        }
-
-        private static VRCExpressionParameters.Parameter[] SelectAv3SaveLoadHarnessSavedParameters(
-            IEnumerable<VRCExpressionParameters.Parameter> candidates,
-            int maxSampleCount)
-        {
-            var candidateArray = (candidates ?? Enumerable.Empty<VRCExpressionParameters.Parameter>())
-                .Where(parameter => parameter != null && parameter.saved)
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .ToArray();
-            var sampledParameters = SelectAv3SaveLoadHarnessParameters(candidateArray, maxSampleCount);
-            var requiredVrcFuryParameters = SelectVrcFuryCreatedSavedToggleParameters(candidateArray);
-            if (requiredVrcFuryParameters.Length == 0)
-                return sampledParameters;
-
-            return sampledParameters
-                .Concat(requiredVrcFuryParameters)
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .ToArray();
-        }
-
-        internal static VRCExpressionParameters.Parameter[] SelectVrcFuryCreatedSavedToggleParameters(
-            VRCExpressionParameters expressionParameters)
-        {
-            return SelectVrcFuryCreatedSavedToggleParameters(
-                EnumerateDistinctSupportedAv3SaveLoadHarnessParameters(expressionParameters, saved: true));
-        }
-
-        private static VRCExpressionParameters.Parameter[] SelectVrcFuryCreatedSavedToggleParameters(
-            IEnumerable<VRCExpressionParameters.Parameter> candidates)
-        {
-            return (candidates ?? Enumerable.Empty<VRCExpressionParameters.Parameter>())
-                .Where(parameter => parameter != null
-                    && parameter.saved
-                    && IsSupportedAv3SaveLoadHarnessParameter(parameter)
-                    && IsVrcFuryCreatedStableToggleParameterName(parameter.name))
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .ToArray();
-        }
-
-        internal static VRCExpressionParameters.Parameter[] SelectAv3SaveLoadHarnessParameters(
-            VRCExpressionParameters expressionParameters,
-            bool saved,
-            int maxCount)
-        {
-            return SelectAv3SaveLoadHarnessParameters(
-                EnumerateDistinctSupportedAv3SaveLoadHarnessParameters(expressionParameters, saved),
-                maxCount);
-        }
-
-        private static IEnumerable<VRCExpressionParameters.Parameter> EnumerateDistinctSupportedAv3SaveLoadHarnessParameters(
-            VRCExpressionParameters expressionParameters,
-            bool saved)
-        {
-            if (expressionParameters == null)
-                return Enumerable.Empty<VRCExpressionParameters.Parameter>();
-
-            return (expressionParameters.parameters ?? Array.Empty<VRCExpressionParameters.Parameter>())
-                .Where(parameter => IsSupportedAv3SaveLoadHarnessParameter(parameter) && parameter.saved == saved)
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First());
-        }
-
-        private static VRCExpressionParameters.Parameter[] SelectAv3SaveLoadHarnessParameters(
-            IEnumerable<VRCExpressionParameters.Parameter> candidates,
-            int maxCount)
-        {
-            maxCount = Math.Max(0, maxCount);
-            if (maxCount == 0)
-                return Array.Empty<VRCExpressionParameters.Parameter>();
-
-            var candidateArray = (candidates ?? Enumerable.Empty<VRCExpressionParameters.Parameter>())
-                .Where(IsSupportedAv3SaveLoadHarnessParameter)
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .ToArray();
-            var selected = new List<VRCExpressionParameters.Parameter>(maxCount);
-            var typeOrder = new[]
-            {
-                VRCExpressionParameters.ValueType.Bool,
-                VRCExpressionParameters.ValueType.Int,
-                VRCExpressionParameters.ValueType.Float,
-            };
-
-            while (selected.Count < maxCount)
-            {
-                bool addedAny = false;
-                foreach (var type in typeOrder)
-                {
-                    if (selected.Count >= maxCount)
-                        break;
-                    var next = candidateArray.FirstOrDefault(parameter =>
-                        parameter.valueType == type
-                        && selected.All(existing => !string.Equals(existing.name, parameter.name, StringComparison.Ordinal)));
-                    if (next == null)
-                        continue;
-                    selected.Add(next);
-                    addedAny = true;
-                }
-                if (!addedAny)
-                    break;
-            }
-            return selected.ToArray();
-        }
-
-        internal static AnimatorController ResolveAv3SaveLoadHarnessAnimatorController(VRCAvatarDescriptor avatar)
-        {
-            if (avatar != null && avatar.baseAnimationLayers != null)
-            {
-                for (int i = 0; i < avatar.baseAnimationLayers.Length; i++)
-                {
-                    var layer = avatar.baseAnimationLayers[i];
-                    if (layer.type != VRCAvatarDescriptor.AnimLayerType.FX)
-                        continue;
-
-                    if (layer.animatorController is AnimatorController avatarFxController)
-                        return avatarFxController;
-                    break;
-                }
-            }
-
-            return AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
-        }
-
-        internal static VRCExpressionParameters.Parameter[] ExcludeAnimatorDrivenAv3SaveLoadHarnessParameters(
-            IEnumerable<VRCExpressionParameters.Parameter> parameters,
-            AnimatorController controller,
-            out string[] excludedNames)
-        {
-            var selectedParameters = (parameters ?? Enumerable.Empty<VRCExpressionParameters.Parameter>())
-                .Where(parameter => parameter != null && !string.IsNullOrWhiteSpace(parameter.name))
-                .GroupBy(parameter => parameter.name, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .ToArray();
-            excludedNames = Array.Empty<string>();
-            if (selectedParameters.Length == 0 || controller == null)
-                return selectedParameters;
-
-            var targetNames = new HashSet<string>(selectedParameters.Select(parameter => parameter.name), StringComparer.Ordinal);
-            var externallyDrivenNames = CollectExternallyAnimatorDrivenParameterNames(controller, targetNames);
-            if (externallyDrivenNames.Count == 0)
-                return selectedParameters;
-
-            excludedNames = selectedParameters
-                .Where(parameter => externallyDrivenNames.Contains(parameter.name))
-                .Select(parameter => parameter.name)
-                .ToArray();
-            return selectedParameters
-                .Where(parameter => !externallyDrivenNames.Contains(parameter.name))
-                .ToArray();
-        }
-
-        private static HashSet<string> CollectExternallyAnimatorDrivenParameterNames(
-            AnimatorController controller,
-            ISet<string> targetNames)
-        {
-            var drivenNames = new HashSet<string>(StringComparer.Ordinal);
-            if (controller == null || targetNames == null || targetNames.Count == 0)
-                return drivenNames;
-
-            foreach (var layer in controller.layers ?? Array.Empty<AnimatorControllerLayer>())
-            {
-                if (layer == null
-                    || layer.stateMachine == null
-                    || IsAsmLiteGeneratedAnimatorLayerName(layer.name))
-                {
-                    continue;
-                }
-
-                CollectExternallyAnimatorDrivenParameterNames(layer.stateMachine, targetNames, drivenNames);
-            }
-            return drivenNames;
-        }
-
-        private static void CollectExternallyAnimatorDrivenParameterNames(
-            AnimatorStateMachine stateMachine,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (stateMachine == null || targetNames == null || drivenNames == null)
-                return;
-
-            foreach (var driver in (stateMachine.behaviours ?? Array.Empty<StateMachineBehaviour>()).OfType<VRCAvatarParameterDriver>())
-                CollectDrivenParameterNames(driver, targetNames, drivenNames);
-
-            foreach (var transition in stateMachine.anyStateTransitions ?? Array.Empty<AnimatorStateTransition>())
-                CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
-            foreach (var transition in stateMachine.entryTransitions ?? Array.Empty<AnimatorTransition>())
-                CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
-            foreach (var childState in stateMachine.states ?? Array.Empty<ChildAnimatorState>())
-            {
-                var state = childState.state;
-                if (state == null)
-                    continue;
-
-                foreach (var driver in (state.behaviours ?? Array.Empty<StateMachineBehaviour>()).OfType<VRCAvatarParameterDriver>())
-                    CollectDrivenParameterNames(driver, targetNames, drivenNames);
-
-                foreach (var transition in state.transitions ?? Array.Empty<AnimatorStateTransition>())
-                    CollectTransitionConditionParameterNames(transition, targetNames, drivenNames);
-
-                CollectMotionParameterNames(state.motion, targetNames, drivenNames);
-            }
-
-            foreach (var childStateMachine in stateMachine.stateMachines ?? Array.Empty<ChildAnimatorStateMachine>())
-                CollectExternallyAnimatorDrivenParameterNames(childStateMachine.stateMachine, targetNames, drivenNames);
-        }
-
-        private static void CollectTransitionConditionParameterNames(
-            AnimatorTransitionBase transition,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (transition == null || targetNames == null || drivenNames == null)
-                return;
-
-            foreach (var condition in transition.conditions ?? Array.Empty<AnimatorCondition>())
-            {
-                if (!string.IsNullOrWhiteSpace(condition.parameter) && targetNames.Contains(condition.parameter))
-                    drivenNames.Add(condition.parameter);
-            }
-        }
-
-        private static void CollectMotionParameterNames(
-            Motion motion,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (motion == null || targetNames == null || drivenNames == null)
-                return;
-
-            if (!(motion is BlendTree blendTree))
-                return;
-
-            if (!string.IsNullOrWhiteSpace(blendTree.blendParameter) && targetNames.Contains(blendTree.blendParameter))
-                drivenNames.Add(blendTree.blendParameter);
-            if (!string.IsNullOrWhiteSpace(blendTree.blendParameterY) && targetNames.Contains(blendTree.blendParameterY))
-                drivenNames.Add(blendTree.blendParameterY);
-
-            foreach (var child in blendTree.children)
-            {
-                if (!string.IsNullOrWhiteSpace(child.directBlendParameter) && targetNames.Contains(child.directBlendParameter))
-                    drivenNames.Add(child.directBlendParameter);
-                CollectMotionParameterNames(child.motion, targetNames, drivenNames);
-            }
-        }
-
-        private static void CollectDrivenParameterNames(
-            VRCAvatarParameterDriver driver,
-            ISet<string> targetNames,
-            HashSet<string> drivenNames)
-        {
-            if (driver == null || targetNames == null || drivenNames == null)
-                return;
-
-            foreach (var parameter in driver.parameters ?? Enumerable.Empty<VRC_AvatarParameterDriver.Parameter>())
-            {
-                if (!string.IsNullOrWhiteSpace(parameter.name) && targetNames.Contains(parameter.name))
-                    drivenNames.Add(parameter.name);
-            }
-        }
-
-        private static bool IsAsmLiteGeneratedAnimatorLayerName(string layerName)
-        {
-            return !string.IsNullOrWhiteSpace(layerName)
-                && layerName.StartsWith("ASMLite_", StringComparison.Ordinal);
-        }
-
-        private static bool IsSupportedAv3SaveLoadHarnessParameter(VRCExpressionParameters.Parameter parameter)
-        {
-            return parameter != null
-                && !string.IsNullOrWhiteSpace(parameter.name)
-                && !parameter.name.StartsWith("ASMLite_", StringComparison.Ordinal)
-                && !IsVolatileAv3SaveLoadHarnessParameterName(parameter.name)
-                && !string.Equals(parameter.name, ASMLiteAv3RuntimeBridge.ASMLiteControlParameterName, StringComparison.Ordinal)
-                && (parameter.valueType == VRCExpressionParameters.ValueType.Bool
-                    || parameter.valueType == VRCExpressionParameters.ValueType.Int
-                    || parameter.valueType == VRCExpressionParameters.ValueType.Float);
-        }
-
-        private static bool IsVrcFuryCreatedStableToggleParameterName(string parameterName)
-        {
-            if (string.IsNullOrWhiteSpace(parameterName))
-                return false;
-
-            if (!parameterName.StartsWith("VF", StringComparison.Ordinal))
-                return false;
-
-            int index = 2;
-            if (index >= parameterName.Length || !char.IsDigit(parameterName[index]))
-                return false;
-
-            while (index < parameterName.Length && char.IsDigit(parameterName[index]))
-                index++;
-
-            if (index >= parameterName.Length || parameterName[index] != '_')
-                return false;
-
-            string tail = parameterName.Substring(index + 1);
-            return !tail.StartsWith("SyncIndex", StringComparison.Ordinal)
-                && tail.IndexOf("_SyncData", StringComparison.Ordinal) < 0
-                && tail.IndexOf("SyncData", StringComparison.Ordinal) < 0;
-        }
-
-        private static bool IsVolatileAv3SaveLoadHarnessParameterName(string parameterName)
-        {
-            if (string.IsNullOrWhiteSpace(parameterName))
-                return true;
-
-            if (parameterName.StartsWith("Go/", StringComparison.Ordinal))
-                return true;
-
-            if (parameterName.IndexOf("_SyncData", StringComparison.Ordinal) >= 0
-                || parameterName.IndexOf("_SyncIndex", StringComparison.Ordinal) >= 0)
-                return true;
-
-            switch (parameterName)
-            {
-                case "VRCEmote":
-                case "VRCFaceBlendH":
-                case "VRCFaceBlendV":
-                case "GestureLeft":
-                case "GestureRight":
-                case "Viseme":
-                case "TrackingType":
-                case "VRMode":
-                    return true;
-                default:
-                    return false;
-            }
-        }
-
-        internal static bool TryAssertAv3SaveLoadGeneratedCoverage(
-            IEnumerable<VRCExpressionParameters.Parameter> savedParameters,
-            out string detail)
-        {
-            var generatedParameters = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            if (generatedParameters == null)
-            {
-                detail = $"review-required: AV3 save/load harness could not load generated expression parameters at '{ASMLiteAssetPaths.ExprParams}'. Rebuild before running the harness.";
-                return false;
-            }
-
-            return TryAssertAv3SaveLoadGeneratedCoverage(savedParameters, generatedParameters, out detail);
-        }
-
-        internal static bool TryAssertAv3SaveLoadGeneratedCoverage(
-            IEnumerable<VRCExpressionParameters.Parameter> savedParameters,
-            VRCExpressionParameters generatedParameters,
-            out string detail)
-        {
-            detail = string.Empty;
-            var requiredBackupNames = (savedParameters ?? Enumerable.Empty<VRCExpressionParameters.Parameter>())
-                .Where(IsSupportedAv3SaveLoadHarnessParameter)
-                .Select(parameter => $"ASMLite_Bak_S1_{parameter.name}")
-                .Distinct(StringComparer.Ordinal)
-                .ToArray();
-            if (requiredBackupNames.Length == 0)
-                return true;
-
-            var generatedNames = new HashSet<string>(
-                (generatedParameters == null ? Array.Empty<VRCExpressionParameters.Parameter>() : generatedParameters.parameters ?? Array.Empty<VRCExpressionParameters.Parameter>())
-                    .Where(parameter => parameter != null && !string.IsNullOrWhiteSpace(parameter.name))
-                    .Select(parameter => parameter.name),
-                StringComparer.Ordinal);
-
-            var missing = requiredBackupNames
-                .Where(name => !generatedNames.Contains(name))
-                .ToArray();
-            if (missing.Length == 0)
-            {
-                detail = $"AV3 save/load generated coverage check passed for saved parameters: {string.Join(", ", requiredBackupNames)}.";
-                return true;
-            }
-
-            detail = "review-required: AV3 save/load harness selected saved parameters without generated ASM-Lite backup coverage. "
-                + $"Missing slot 1 backup parameters: {string.Join(", ", missing)}. "
-                + "Reset parameter exclusions and rebuild before entering playmode so VRCFury toggle parameters selected by the harness are saved.";
-            return false;
-        }
-
-        private static ASMLiteAv3ParameterDescriptor ToAv3SaveLoadDescriptor(VRCExpressionParameters.Parameter parameter)
-        {
-            return ASMLiteAv3SaveLoadHarness.Descriptor(parameter.name, parameter.valueType);
         }
 
         private static bool TryValidateScenePath(string scenePath, out string detail)
@@ -2580,24 +2171,45 @@ namespace ASMLite.Tests.Editor
             });
         }
 
+        public void RequireSafeSceneReplacement()
+        {
+            if (!_fixtureService.AssertCleanBaseline(out string detail))
+                throw new InvalidOperationException(detail);
+            ASMLiteSmokeSetupFixtureService.RequireSafeSceneReplacement();
+        }
+
         public void ExitEditorWithoutSaving(int exitCode)
         {
-            try
-            {
-                EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
-            }
-            catch (Exception exception)
-            {
-                Debug.LogWarning($"ASM-Lite smoke host could not discard open scenes before exit: {exception.Message}");
-            }
-
             EditorApplication.Exit(exitCode);
         }
     }
 
+    [InitializeOnLoad]
     internal static class ASMLiteSmokeOverlayHost
     {
         private static ASMLiteSmokeOverlayHostRunner s_activeRunner;
+        private static readonly ConditionalWeakTable<ASMLiteWindow, ASMLiteSmokePresentation> s_presentations
+            = new ConditionalWeakTable<ASMLiteWindow, ASMLiteSmokePresentation>();
+
+        static ASMLiteSmokeOverlayHost()
+        {
+            ASMLiteWindow.SmokePresentationFactory = window =>
+            {
+                var presentation = s_presentations.GetValue(window, owner => new ASMLiteSmokePresentation(owner));
+                return presentation.CreateCallbacks(() =>
+                {
+                    presentation.Dispose();
+                    s_presentations.Remove(window);
+                });
+            };
+        }
+
+        internal static ASMLiteSmokePresentation GetPresentation(ASMLiteWindow window)
+        {
+            if (s_presentations.TryGetValue(window, out var presentation))
+                return presentation;
+            throw new InvalidOperationException("This window has no active smoke presentation.");
+        }
 
         public static void RunFromCommandLine()
         {
@@ -2685,7 +2297,6 @@ namespace ASMLite.Tests.Editor
             internal ASMLiteSmokeProtocolCommand Command;
             internal ASMLiteSmokeSuiteExecutionResult Result;
             internal string EffectiveResetPolicy;
-            internal int RunOrdinal;
             internal string StartedAtUtc;
             internal double StartedAtSeconds;
             internal int FirstRunEventSeq;
@@ -2745,12 +2356,14 @@ namespace ASMLite.Tests.Editor
             _processedCommandIds = ASMLiteSmokeProtocol.RecoverProcessedCommandIdsFromEventLog(_paths.EventsLogPath);
             _lastEventSeq = RecoverLastEventSequence(_paths.EventsLogPath);
             _lastCommandSeq = 0;
-            _runOrdinal = 0;
             _activeRun = null;
             ClearActiveReviewContext();
 
             try
             {
+                _runOrdinal = _paths.GetLastOccupiedRunOrdinal();
+                if (!_runtime.AdmitSetupFixtureRecovery(out string admissionDetail))
+                    throw new InvalidOperationException(admissionDetail);
                 _runtime.CloseAutomationWindowIfOpen();
                 _runtime.StartConsoleErrorCapture();
 
@@ -2768,6 +2381,9 @@ namespace ASMLite.Tests.Editor
                     "Session metadata validated and Unity host boot requested.",
                     commandId: string.Empty);
                 _lastEventSeq = sessionStartedSeq;
+
+                if (_configuration.ExitOnReady)
+                    _runtime.RequireSafeSceneReplacement();
 
                 string readyMessage = "Unity host ready for suite commands.";
                 int readyEventSeq = _lastEventSeq + 1;
@@ -2845,7 +2461,7 @@ namespace ASMLite.Tests.Editor
             bool hadActiveRunAtTickStart = _activeRun != null;
             ProcessCommandFiles();
 
-            if (hadActiveRunAtTickStart && _activeRun != null)
+            if (_isRunning && hadActiveRunAtTickStart && _activeRun != null)
                 TickActiveRun();
         }
 
@@ -2873,7 +2489,7 @@ namespace ASMLite.Tests.Editor
             }
 
             parsedCommands.Sort((left, right) => left.Item2.commandSeq.CompareTo(right.Item2.commandSeq));
-            for (int i = 0; i < parsedCommands.Count; i++)
+            for (int i = 0; i < parsedCommands.Count && _isRunning; i++)
             {
                 ASMLiteSmokeProtocolCommand command = parsedCommands[i].Item2;
                 if (_processedCommandIds.Contains(command.commandId))
@@ -2995,7 +2611,6 @@ namespace ASMLite.Tests.Editor
                     command.runSuite.requestedResetDefault,
                     suite.resetOverride);
 
-                int runOrdinal = _runOrdinal + 1;
                 string runId = $"run-{command.commandSeq:D4}-{ASMLiteSmokeSessionPaths.NormalizePortableIdentifier(suite.suiteId, nameof(suite.suiteId))}";
                 var result = new ASMLiteSmokeSuiteExecutionResult
                 {
@@ -3014,7 +2629,6 @@ namespace ASMLite.Tests.Editor
                     Command = command,
                     Result = result,
                     EffectiveResetPolicy = effectiveResetPolicy,
-                    RunOrdinal = runOrdinal,
                     StartedAtUtc = _runtime.GetUtcNowIso(),
                     StartedAtSeconds = _runtime.GetTimeSinceStartup(),
                     FirstRunEventSeq = 0,
@@ -3601,7 +3215,6 @@ namespace ASMLite.Tests.Editor
                 activeRun.Suite,
                 activeRun.Command,
                 activeRun.Result,
-                activeRun.RunOrdinal,
                 activeRun.StartedAtUtc,
                 runEndedAtUtc,
                 activeRun.StartedAtSeconds,
@@ -3636,8 +3249,6 @@ namespace ASMLite.Tests.Editor
                     completionMessage,
                     _lastEventSeq,
                     _lastCommandSeq);
-
-                _runOrdinal = activeRun.RunOrdinal;
                 return;
             }
 
@@ -3664,8 +3275,6 @@ namespace ASMLite.Tests.Editor
                 completionMessage,
                 _lastEventSeq,
                 _lastCommandSeq);
-
-            _runOrdinal = activeRun.RunOrdinal;
         }
 
         private string BuildRunCompletionMessage(ASMLiteSmokeSuiteExecutionResult result, string resultStatus)
@@ -3844,7 +3453,6 @@ namespace ASMLite.Tests.Editor
                 }
 
                 case "exit":
-                    ClearActiveReviewContext();
                     HandleShutdownSession(command);
                     return;
             }
@@ -3898,7 +3506,6 @@ namespace ASMLite.Tests.Editor
             ASMLiteSmokeSuiteDefinition suite,
             ASMLiteSmokeProtocolCommand command,
             ASMLiteSmokeSuiteExecutionResult result,
-            int runOrdinal,
             string startedAtUtc,
             string endedAtUtc,
             double startedAtSeconds,
@@ -3907,9 +3514,7 @@ namespace ASMLite.Tests.Editor
             int lastRunEventSeq,
             string resultStatus = null)
         {
-            string resultPath = _paths.GetResultPath(runOrdinal, result.SuiteId);
-            string failurePath = _paths.GetFailurePath(runOrdinal, result.SuiteId);
-
+            int runOrdinal = checked(++_runOrdinal);
             ASMLiteSmokeProtocolEvent[] allEvents =
                 ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(_paths.EventsLogPath);
             ASMLiteSmokeProtocolEvent[] runEvents = allEvents
@@ -3931,13 +3536,9 @@ namespace ASMLite.Tests.Editor
                 : resultStatus.Trim();
             bool shouldWriteFailureArtifact = string.Equals(normalizedResultStatus, "failed", StringComparison.Ordinal);
 
-            ASMLiteSmokeArtifactReferences artifactRefs = new ASMLiteSmokeArtifactWriter(_paths, GetSessionRelativePath)
-                .PrepareRunArtifacts(
-                    runOrdinal,
-                    result.SuiteId,
-                    runEvents,
-                    BuildNUnitXml(result, command.commandId, startedAtUtc, endedAtUtc),
-                    shouldWriteFailureArtifact);
+            var writer = new ASMLiteSmokeArtifactWriter(_paths, GetSessionRelativePath);
+            ASMLiteSmokeArtifactReferences artifactRefs =
+                writer.GetRunArtifactReferences(runOrdinal, result.SuiteId, shouldWriteFailureArtifact);
 
             double durationSeconds = Math.Max(0d, endedAtSeconds - startedAtSeconds);
             ASMLiteSmokeRunResultDocument resultDocument = new ASMLiteSmokeRunResultDocument
@@ -3959,8 +3560,8 @@ namespace ASMLite.Tests.Editor
                 artifactPaths = artifactRefs,
                 catalogSnapshotPath = GetSessionRelativePath(_paths.CatalogSnapshotPath)
             };
-            ASMLiteSmokeArtifactPaths.WriteResultDocumentAtomically(resultPath, resultDocument, true);
 
+            ASMLiteSmokeFailureDocument failureDocument = null;
             if (shouldWriteFailureArtifact)
             {
                 string[] lastEvents = runEvents.Select(evt => evt.message)
@@ -3969,7 +3570,7 @@ namespace ASMLite.Tests.Editor
                 if (lastEvents.Length > 5)
                     lastEvents = lastEvents.Skip(lastEvents.Length - 5).ToArray();
 
-                ASMLiteSmokeFailureDocument failureDocument = ASMLiteSmokeFailureReport.Build(
+                failureDocument = ASMLiteSmokeFailureReport.Build(
                     _sessionId,
                     command.commandId,
                     result,
@@ -3980,8 +3581,14 @@ namespace ASMLite.Tests.Editor
                     lastRunEventSeq,
                     endedAtUtc,
                     lastEvents);
-                ASMLiteSmokeArtifactPaths.WriteFailureDocumentAtomically(failurePath, failureDocument, true);
             }
+
+            writer.PublishRunArtifacts(
+                runOrdinal,
+                runEvents,
+                BuildNUnitXml(result, command.commandId, startedAtUtc, endedAtUtc),
+                resultDocument,
+                failureDocument);
         }
 
         private static string BuildNUnitXml(
@@ -4109,6 +3716,16 @@ namespace ASMLite.Tests.Editor
 
         private void HandleShutdownSession(ASMLiteSmokeProtocolCommand command)
         {
+            try
+            {
+                _runtime.RequireSafeSceneReplacement();
+            }
+            catch (InvalidOperationException ex)
+            {
+                RejectCommand(command, $"Shutdown refused: {ex.Message}");
+                return;
+            }
+
             int exitSeq = _lastEventSeq + 1;
             const string exitingMessage = "shutdown-session command accepted; Unity host exiting.";
             PublishHostState(
@@ -4127,6 +3744,8 @@ namespace ASMLite.Tests.Editor
             _currentState = ASMLiteSmokeProtocol.HostStateExiting;
             _currentMessage = exitingMessage;
             _processedCommandIds.Add(command.commandId);
+            _activeRun = null;
+            ClearActiveReviewContext();
 
             _isRunning = false;
             UnregisterUpdate();

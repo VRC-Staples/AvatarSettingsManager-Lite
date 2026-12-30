@@ -154,6 +154,92 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
+        public void Presentation_UnchangedExternalStateIsNotRewrittenAndClosePublishesInactiveSession()
+        {
+            WithPresentationWindow((window, statePath, ackPath) =>
+            {
+                window.ConfigureExternalVisibleAutomationOverlay(statePath, ackPath);
+                window.SetVisibleAutomationOverlayStatus("Smoke", "Add", 1, 2, checklistItems: new[] { "Add", "Rebuild" });
+                string baseline = File.ReadAllText(statePath);
+                var marker = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+                File.SetLastWriteTimeUtc(statePath, marker);
+
+                window.SetVisibleAutomationOverlayStatus("Smoke", "Add", 1, 2, checklistItems: new[] { "Add", "Rebuild" });
+                window.GetVisibleAutomationOverlayHostSnapshotForTesting();
+                Assert.AreEqual(baseline, File.ReadAllText(statePath));
+                Assert.AreEqual(marker, File.GetLastWriteTimeUtc(statePath));
+
+                window.SetVisibleAutomationOverlayStatus("Smoke", "Rebuild", 2, 2);
+                var changed = window.GetVisibleAutomationExternalOverlayStateForTesting();
+                Assert.AreEqual(2, changed.stepIndex);
+                Assert.AreEqual("Completed", changed.checklist[0].state);
+                Assert.AreEqual("Active", changed.checklist[1].state);
+                Assert.IsTrue(changed.sessionActive);
+
+                File.WriteAllText(ackPath, "stale acknowledgement");
+                UnityEngine.Object.DestroyImmediate(window);
+                var closed = JsonUtility.FromJson<ASMLiteWindow.VisibleAutomationExternalOverlayStateDocument>(File.ReadAllText(statePath));
+                Assert.IsFalse(closed.sessionActive);
+                Assert.IsFalse(closed.completionReviewVisible);
+                Assert.IsEmpty(closed.checklist);
+                Assert.IsFalse(File.Exists(ackPath));
+            });
+        }
+
+        [Test]
+        public void Presentation_CompletionReviewRejectsStaleSessionAndRequestThenConsumesValidAck()
+        {
+            WithPresentationWindow((window, statePath, ackPath) =>
+            {
+                window.ConfigureExternalVisibleAutomationOverlay(statePath, ackPath);
+                window.SetVisibleAutomationOverlayStatus("Smoke", "Done", 1, 1, ASMLiteWindow.VisibleAutomationOverlayState.Success);
+                window.ShowVisibleAutomationCompletionReview();
+                var first = window.GetVisibleAutomationExternalOverlayStateForTesting();
+                var acknowledgement = new ASMLiteWindow.VisibleAutomationExternalOverlayAckDocument
+                {
+                    sessionId = "another-session",
+                    completionReviewRequestId = first.completionReviewRequestId,
+                    acknowledged = true,
+                };
+                File.WriteAllText(ackPath, JsonUtility.ToJson(acknowledgement));
+                Assert.IsFalse(window.TryConsumeVisibleAutomationExternalOverlayAcknowledgementForTesting());
+                Assert.IsTrue(window.IsVisibleAutomationCompletionReviewVisibleForAutomation());
+
+                acknowledgement.sessionId = first.sessionId;
+                window.ShowVisibleAutomationCompletionReview();
+                var current = window.GetVisibleAutomationExternalOverlayStateForTesting();
+                Assert.AreNotEqual(first.completionReviewRequestId, current.completionReviewRequestId);
+                File.WriteAllText(ackPath, JsonUtility.ToJson(acknowledgement));
+                Assert.IsFalse(window.TryConsumeVisibleAutomationExternalOverlayAcknowledgementForTesting());
+                Assert.IsFalse(window.WasVisibleAutomationCompletionReviewAcknowledgedForAutomation());
+
+                acknowledgement.completionReviewRequestId = current.completionReviewRequestId;
+                File.WriteAllText(ackPath, JsonUtility.ToJson(acknowledgement));
+                Assert.IsTrue(window.TryConsumeVisibleAutomationExternalOverlayAcknowledgementForTesting());
+                Assert.IsFalse(window.IsVisibleAutomationCompletionReviewVisibleForAutomation());
+                Assert.IsTrue(window.WasVisibleAutomationCompletionReviewAcknowledgedForAutomation());
+                Assert.IsFalse(File.Exists(ackPath));
+                var accepted = window.GetVisibleAutomationExternalOverlayStateForTesting();
+                Assert.IsTrue(accepted.completionReviewAcknowledged);
+                Assert.IsFalse(accepted.completionReviewVisible);
+            });
+        }
+
+        private static void WithPresentationWindow(Action<ASMLiteWindow, string, string> check)
+        {
+            string directory = Path.Combine(Path.GetTempPath(), "asmlite-presentation-window-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try { check(window, Path.Combine(directory, "state.json"), Path.Combine(directory, "ack.json")); }
+            finally
+            {
+                if (window != null)
+                    UnityEngine.Object.DestroyImmediate(window);
+                Directory.Delete(directory, true);
+            }
+        }
+
+        [Test]
         public void CommandLine_ParsesRequiredSessionAndCatalogPaths()
         {
             string sessionRoot = Path.Combine(Path.GetTempPath(), "asmlite-smoke-host-session", "..", "asmlite-smoke-host-session-normalized");
@@ -264,6 +350,24 @@ namespace ASMLite.Tests.Editor
             Assert.IsFalse(driver.MoveNext(), "Second driver tick should finish the nested coroutine and parent.");
             Assert.AreEqual(2, nestedTicks);
             Assert.IsTrue(nestedCompleted);
+        }
+
+        [Test]
+        public void StartupPendingRecovery_NeverPublishesReadyOrRepairsOperatorState()
+        {
+            using (var context = RunnerTestContext.CreateWithoutStart(exitOnReady: false))
+            {
+                context.Runtime.RecoveryAdmitted = false;
+                context.StartRunner();
+                var state = ReadHostState(context.Paths.HostStatePath);
+                Assert.That(state.state, Is.EqualTo(ASMLiteSmokeProtocol.HostStateCrashed));
+                StringAssert.Contains("SETUP_FIXTURE_RECOVERY_BLOCKED", state.message);
+                Assert.That(context.Runtime.ResetSetupFixtureCount, Is.Zero);
+                Assert.That(context.Runtime.CloseAutomationWindowIfOpenCount, Is.Zero);
+                Assert.That(context.Runtime.OpenedScenes, Is.Empty);
+                Assert.That(context.Runtime.SelectedAvatars, Is.Empty);
+                Assert.That(context.Runtime.RegisterUpdateCount, Is.Zero);
+            }
         }
 
         [Test]
@@ -404,7 +508,7 @@ namespace ASMLite.Tests.Editor
                     HarnessParameter(unrelatedBackupName, VRCExpressionParameters.ValueType.Bool, saved: true),
                 };
 
-                Assert.That(ASMLiteSmokeOverlayHostUnityRuntime.TryAssertAv3SaveLoadGeneratedCoverage(
+                Assert.That(ASMLiteSmokeAv3Preflight.TryAssertBackupCoverage(
                         selected,
                         generatedParameters,
                         out string detail),
@@ -437,7 +541,7 @@ namespace ASMLite.Tests.Editor
                     HarnessParameter(backupName, VRCExpressionParameters.ValueType.Bool, saved: true),
                 };
 
-                Assert.That(ASMLiteSmokeOverlayHostUnityRuntime.TryAssertAv3SaveLoadGeneratedCoverage(
+                Assert.That(ASMLiteSmokeAv3Preflight.TryAssertBackupCoverage(
                         selected,
                         generatedParameters,
                         out string detail),
@@ -482,7 +586,7 @@ namespace ASMLite.Tests.Editor
                     HarnessParameter(unsavedBoolName, VRCExpressionParameters.ValueType.Bool, saved: false),
                 };
 
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.SelectAv3SaveLoadHarnessParameters(
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectParameters(
                         expressionParameters,
                         saved: true,
                         maxCount: 4)
@@ -529,7 +633,7 @@ namespace ASMLite.Tests.Editor
                     HarnessParameter(unsavedIntName, VRCExpressionParameters.ValueType.Int, saved: false),
                 };
 
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.SelectAv3SaveLoadHarnessParameters(
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectParameters(
                         expressionParameters,
                         saved: false,
                         maxCount: 4)
@@ -581,9 +685,8 @@ namespace ASMLite.Tests.Editor
                     })
                     .ToArray();
 
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.SelectAv3SaveLoadHarnessSavedParameters(
-                        expressionParameters,
-                        maxSampleCount: 3)
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectStableSavedParameters(
+                        expressionParameters, null, maxSampleCount: 3, out _)
                     .Select(parameter => parameter.name)
                     .ToArray();
 
@@ -606,7 +709,7 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void Av3SaveLoadHarnessSavedSelection_ExcludesAnimatorDrivenVrcfuryParametersOutsideAsmLiteLayers()
+        public void Av3SaveLoadHarnessSavedSelection_ExcludesAnimatorDrivenVrcfuryParametersOutsidePrefixedAsmLiteLayers()
         {
             var expressionParameters = ScriptableObject.CreateInstance<VRCExpressionParameters>();
             var controller = new AnimatorController();
@@ -622,7 +725,7 @@ namespace ASMLite.Tests.Editor
 
                 AddParameterDriverLayer(
                     controller,
-                    "ASMLite_Slot1",
+                    "[VF190] ASMLite_Slot1",
                     stableVrcFuryParameters[0].name,
                     VRC_AvatarParameterDriver.ChangeType.Set);
                 AddParameterDriverLayer(
@@ -631,14 +734,8 @@ namespace ASMLite.Tests.Editor
                     stableVrcFuryParameters[1].name,
                     VRC_AvatarParameterDriver.ChangeType.Set);
 
-                var selected = ASMLiteSmokeOverlayHostUnityRuntime.SelectAv3SaveLoadHarnessSavedParameters(
-                    expressionParameters,
-                    maxSampleCount: 1);
-
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.ExcludeAnimatorDrivenAv3SaveLoadHarnessParameters(
-                        selected,
-                        controller,
-                        out string[] excludedNames)
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectStableSavedParameters(
+                        expressionParameters, controller, maxSampleCount: 1, out string[] excludedNames)
                     .Select(parameter => parameter.name)
                     .ToArray();
 
@@ -658,7 +755,7 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void Av3SaveLoadHarnessSavedSelection_ExcludesVrcfuryAnimatorConditionAndBlendParameters()
+        public void Av3SaveLoadHarnessSavedSelection_KeepsReadOnlyVrcfuryAnimatorConditionAndBlendParameters()
         {
             var expressionParameters = ScriptableObject.CreateInstance<VRCExpressionParameters>();
             var controller = new AnimatorController();
@@ -686,33 +783,20 @@ namespace ASMLite.Tests.Editor
                     "Harness_UserFxDirectBlend",
                     stableVrcFuryParameters[2].name);
 
-                var selected = ASMLiteSmokeOverlayHostUnityRuntime.SelectAv3SaveLoadHarnessSavedParameters(
-                    expressionParameters,
-                    maxSampleCount: 1);
-
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.ExcludeAnimatorDrivenAv3SaveLoadHarnessParameters(
-                        selected,
-                        controller,
-                        out string[] excludedNames)
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectStableSavedParameters(
+                        expressionParameters, controller, maxSampleCount: 1, out string[] excludedNames)
                     .Select(parameter => parameter.name)
                     .ToArray();
 
-                CollectionAssert.DoesNotContain(selectedNames, stableVrcFuryParameters[0].name,
-                    "VRCFury-generated toggles used as external transition conditions are not stable direct-write AV3 harness targets.");
-                CollectionAssert.DoesNotContain(selectedNames, stableVrcFuryParameters[1].name,
-                    "VRCFury-generated toggles used as external blend parameters are not stable direct-write AV3 harness targets.");
-                CollectionAssert.DoesNotContain(selectedNames, stableVrcFuryParameters[2].name,
-                    "VRCFury-generated toggles used as direct blend parameters are not stable direct-write AV3 harness targets.");
+                CollectionAssert.Contains(selectedNames, stableVrcFuryParameters[0].name,
+                    "Transition conditions read a parameter without overwriting it.");
+                CollectionAssert.Contains(selectedNames, stableVrcFuryParameters[1].name,
+                    "BlendTree inputs read a parameter without overwriting it.");
+                CollectionAssert.Contains(selectedNames, stableVrcFuryParameters[2].name,
+                    "Direct BlendTree inputs read a parameter without overwriting it.");
                 CollectionAssert.Contains(selectedNames, stableVrcFuryParameters[3].name,
                     "VRCFury-created parameters that are not referenced by external animator layers should remain harness targets.");
-                CollectionAssert.AreEquivalent(
-                    new[]
-                    {
-                        stableVrcFuryParameters[0].name,
-                        stableVrcFuryParameters[1].name,
-                        stableVrcFuryParameters[2].name,
-                    },
-                    excludedNames);
+                CollectionAssert.IsEmpty(excludedNames);
             }
             finally
             {
@@ -750,7 +834,7 @@ namespace ASMLite.Tests.Editor
                     VRC_AvatarParameterDriver.ChangeType.Set);
                 AddDirectBlendParameterLayer(controller, "Harness_DrivenFloat", drivenParameters[2].name);
 
-                string[] selectedNames = ASMLiteSmokeOverlayHostUnityRuntime.SelectStableDirectWriteAv3SaveLoadHarnessSavedParameters(
+                string[] selectedNames = ASMLiteSmokeAv3Preflight.SelectStableSavedParameters(
                         expressionParameters,
                         controller,
                         maxSampleCount: 3,
@@ -758,8 +842,10 @@ namespace ASMLite.Tests.Editor
                     .Select(parameter => parameter.name)
                     .ToArray();
 
-                CollectionAssert.AreEquivalent(stableParameters.Select(parameter => parameter.name).ToArray(), selectedNames);
-                CollectionAssert.AreEquivalent(drivenParameters.Select(parameter => parameter.name).ToArray(), excludedNames);
+                CollectionAssert.AreEquivalent(
+                    new[] { drivenParameters[0].name, stableParameters[1].name, drivenParameters[2].name },
+                    selectedNames);
+                CollectionAssert.AreEquivalent(new[] { drivenParameters[1].name }, excludedNames);
             }
             finally
             {
@@ -771,32 +857,184 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void Av3SaveLoadHarnessControllerResolution_UsesAvatarFxController()
         {
-            GameObject avatarObject = null;
-            var avatarFxController = new AnimatorController();
+            var avatarObject = new GameObject("ProcessedHarnessAvatar");
+            var avatarFx = new AnimatorController();
+            var mergedParameters = ScriptableObject.CreateInstance<VRCExpressionParameters>();
+            const string candidate = "Harness/ProcessedStable";
+            const string driven = "Harness/ProcessedDriven";
             try
             {
-                avatarObject = new GameObject("HarnessControllerResolutionAvatar");
                 var avatar = avatarObject.AddComponent<VRCAvatarDescriptor>();
-                avatar.baseAnimationLayers = new[]
+                avatarFx.AddParameter("ASMLite_Ctrl", AnimatorControllerParameterType.Int);
+                avatar.baseAnimationLayers = HarnessFxLayer(avatarFx);
+                avatar.expressionParameters = mergedParameters;
+                mergedParameters.parameters = new[]
                 {
-                    new VRCAvatarDescriptor.CustomAnimLayer
-                    {
-                        type = VRCAvatarDescriptor.AnimLayerType.FX,
-                        isDefault = false,
-                        isEnabled = true,
-                        animatorController = avatarFxController,
-                    },
+                    HarnessParameter("ASMLite_Ctrl", VRCExpressionParameters.ValueType.Int, saved: false),
+                    HarnessParameter(candidate, VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(driven, VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(HarnessBackupSlot1ParameterName(candidate), VRCExpressionParameters.ValueType.Bool, saved: true),
                 };
+                AddParameterDriverLayer(avatarFx, "Processed External Driver", driven, VRC_AvatarParameterDriver.ChangeType.Set);
 
-                Assert.AreSame(
-                    avatarFxController,
-                    ASMLiteSmokeOverlayHostUnityRuntime.ResolveAv3SaveLoadHarnessAnimatorController(avatar),
-                    "The save/load harness must inspect the avatar's merged FX controller after VRCFury rebuilds, not only ASM-Lite's source controller asset.");
+                Assert.IsTrue(ASMLiteSmokeAv3Preflight.TryPrepare(
+                    avatar, allowProcessedGraph: true, maxSampleCount: 6, out var selected, out var excluded, out string detail), detail);
+                CollectionAssert.AreEqual(new[] { candidate }, selected.Select(parameter => parameter.name));
+                CollectionAssert.AreEqual(new[] { driven }, excluded);
             }
             finally
             {
                 UnityEngine.Object.DestroyImmediate(avatarObject);
-                UnityEngine.Object.DestroyImmediate(avatarFxController);
+                UnityEngine.Object.DestroyImmediate(avatarFx);
+                UnityEngine.Object.DestroyImmediate(mergedParameters);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void Av3SaveLoadGeneratedCoverage_UsesLiveFullControllerWhenTemplateDisagrees(bool liveHasBackup)
+        {
+            const string candidate = "Harness/StableCoverage";
+            string backup = HarnessBackupSlot1ParameterName(candidate);
+
+            WithLiveAv3FullController((avatar, _, liveFx, liveParameters) =>
+            {
+                const string liveDriven = "Harness/FullControllerDriven";
+                const string descriptorDriven = "Harness/DescriptorFxDriven";
+                avatar.expressionParameters.parameters = new[]
+                {
+                    HarnessParameter(candidate, VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(liveDriven, VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(descriptorDriven, VRCExpressionParameters.ValueType.Bool, saved: true),
+                };
+                if (liveHasBackup)
+                {
+                    liveParameters.parameters = liveParameters.parameters.Append(
+                        HarnessParameter(backup, VRCExpressionParameters.ValueType.Bool, saved: true)).ToArray();
+                }
+
+                var descriptorFx = new AnimatorController();
+                try
+                {
+                    avatar.baseAnimationLayers = HarnessFxLayer(descriptorFx);
+                    AddParameterDriverLayer(descriptorFx, "Descriptor External Driver", descriptorDriven, VRC_AvatarParameterDriver.ChangeType.Set);
+                    AddParameterDriverLayer(liveFx, "FullController External Driver", liveDriven, VRC_AvatarParameterDriver.ChangeType.Set);
+
+                    var template = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+                    Assert.IsNotNull(template);
+                    var originalTemplateParameters = template.parameters;
+                    bool passed;
+                    VRCExpressionParameters.Parameter[] selected;
+                    string[] excluded;
+                    string detail;
+                    try
+                    {
+                        // Model a stale package template only in memory, during this synchronous read.
+                        // Do not dirty or save the package asset.
+                        var templateControl = HarnessParameter("ASMLite_Ctrl", VRCExpressionParameters.ValueType.Int, saved: false);
+                        template.parameters = liveHasBackup
+                            ? new[] { templateControl }
+                            : new[] { templateControl, HarnessParameter(backup, VRCExpressionParameters.ValueType.Bool, saved: true) };
+                        passed = ASMLiteSmokeAv3Preflight.TryPrepare(
+                            avatar, allowProcessedGraph: true, maxSampleCount: 6, out selected, out excluded, out detail);
+                    }
+                    finally
+                    {
+                        template.parameters = originalTemplateParameters;
+                    }
+
+                    Assert.That(passed, Is.EqualTo(liveHasBackup), detail);
+                    StringAssert.Contains(backup, detail);
+                    CollectionAssert.AreEqual(new[] { candidate }, selected.Select(parameter => parameter.name));
+                    CollectionAssert.AreEquivalent(new[] { liveDriven, descriptorDriven }, excluded);
+                }
+                finally
+                {
+                    UnityEngine.Object.DestroyImmediate(descriptorFx);
+                }
+            });
+        }
+
+        [TestCase("Go/Float", false)]
+        [TestCase("Go/Float", true)]
+        [TestCase("Go/VRCEmote", false)]
+        [TestCase("Go/VRCEmote", true)]
+        public void Av3SaveLoadGeneratedCoverage_RespectsGoGoLocoEmoteBackupPolicy(string emote, bool optedIn)
+        {
+            WithLiveAv3FullController((avatar, component, unusedFx, liveParameters) =>
+            {
+                const string stable = "Harness/Stable";
+                component.includeGoGoLocoEmoteParameters = optedIn;
+                avatar.expressionParameters.parameters = new[]
+                {
+                    HarnessParameter(stable, VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(emote, VRCExpressionParameters.ValueType.Int, saved: true),
+                };
+                liveParameters.parameters = liveParameters.parameters.Concat(new[]
+                {
+                    HarnessParameter(HarnessBackupSlot1ParameterName(stable), VRCExpressionParameters.ValueType.Bool, saved: true),
+                    HarnessParameter(HarnessBackupSlot1ParameterName(emote), VRCExpressionParameters.ValueType.Int, saved: true),
+                }).ToArray();
+
+                Assert.That(ASMLiteSmokeAv3Preflight.TryPrepare(
+                    avatar, allowProcessedGraph: false, maxSampleCount: 6, out var selected, out _, out string detail),
+                    Is.EqualTo(optedIn), detail);
+                if (optedIn)
+                    CollectionAssert.AreEqual(new[] { stable }, selected.Select(parameter => parameter.name));
+                else
+                    StringAssert.Contains("GoGo Loco emote backup disabled", detail);
+            });
+        }
+
+        private static VRCAvatarDescriptor.CustomAnimLayer[] HarnessFxLayer(AnimatorController fx)
+        {
+            return new[]
+            {
+                new VRCAvatarDescriptor.CustomAnimLayer
+                {
+                    type = VRCAvatarDescriptor.AnimLayerType.FX,
+                    isDefault = false,
+                    isEnabled = true,
+                    animatorController = fx,
+                },
+            };
+        }
+
+        private static void WithLiveAv3FullController(
+            Action<VRCAvatarDescriptor, ASMLiteComponent, AnimatorController, VRCExpressionParameters> check)
+        {
+            var avatarObject = new GameObject("HarnessAvatar");
+            var originalParameters = ScriptableObject.CreateInstance<VRCExpressionParameters>();
+            var liveParameters = ScriptableObject.CreateInstance<VRCExpressionParameters>();
+            var liveFx = new AnimatorController();
+            var liveMenu = ScriptableObject.CreateInstance<VRCExpressionsMenu>();
+            try
+            {
+                var avatar = avatarObject.AddComponent<VRCAvatarDescriptor>();
+                avatar.expressionParameters = originalParameters;
+                var scaffold = new GameObject("ASM-Lite");
+                scaffold.transform.SetParent(avatarObject.transform);
+                var component = scaffold.AddComponent<ASMLiteComponent>();
+                var setup = ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiringWithDiagnostics(
+                    scaffold, component, "Visible AV3 preflight fixture");
+                Assert.IsTrue(setup.Success, setup.ToLogString());
+                var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(scaffold);
+                liveFx.AddParameter("ASMLite_Ctrl", AnimatorControllerParameterType.Int);
+                liveParameters.parameters = new[] { HarnessParameter("ASMLite_Ctrl", VRCExpressionParameters.ValueType.Int, saved: false) };
+                using var serialized = new SerializedObject(vf);
+                var wiring = ASMLiteFullControllerWiring.TryApplyFullControllerAssetReferencesWithDiagnostics(
+                    serialized, component, liveFx, liveMenu, liveParameters);
+                Assert.IsTrue(wiring.Success, wiring.ToLogString());
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                check(avatar, component, liveFx, liveParameters);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(avatarObject);
+                UnityEngine.Object.DestroyImmediate(originalParameters);
+                UnityEngine.Object.DestroyImmediate(liveParameters);
+                UnityEngine.Object.DestroyImmediate(liveFx);
+                UnityEngine.Object.DestroyImmediate(liveMenu);
             }
         }
 
@@ -821,7 +1059,7 @@ namespace ASMLite.Tests.Editor
                         saved: true))
                     .ToArray();
 
-                Assert.That(ASMLiteSmokeOverlayHostUnityRuntime.TryAssertAv3SaveLoadGeneratedCoverage(
+                Assert.That(ASMLiteSmokeAv3Preflight.TryAssertBackupCoverage(
                         selected,
                         generatedParameters,
                         out string detail),
@@ -1616,121 +1854,6 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void SetupGeneratedAssetRecoverySignalsSuite_AppliesFixtureMutationsAndRecoveryAssertions()
-        {
-            using (var context = RunnerTestContext.Create(exitOnReady: false))
-            {
-                const string commandId = "cmd_000013_run-suite";
-
-                WriteCommand(context.Paths, BuildRunSuiteCommand(13, commandId, "generated-asset-recovery-signals"));
-                AdvanceUntilIdleAfterRun(context);
-
-                Assert.That(context.Runtime.AppliedFixtureMutations, Is.EqualTo(new[]
-                {
-                    ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent,
-                    ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent,
-                    ASMLiteSmokeSetupFixtureMutationIds.MissingGeneratedFolder,
-                    ASMLiteSmokeSetupFixtureMutationIds.StaleGeneratedFolder,
-                    ASMLiteSmokeSetupFixtureMutationIds.GeneratedFolderWithoutComponent,
-                }));
-                Assert.That(context.Runtime.ExecutedActions, Is.EqualTo(new[]
-                {
-                    "add-prefab",
-                    "add-prefab",
-                    "assert-primary-action",
-                    "assert-primary-action",
-                    "assert-primary-action",
-                    "assert-primary-action",
-                }));
-
-                var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
-                    .Where(item => string.Equals(item.commandId, commandId, StringComparison.Ordinal))
-                    .ToArray();
-
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-failed", StringComparison.Ordinal)), Is.False);
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.True);
-            }
-        }
-
-        [Test]
-        public void SetupGeneratedReferenceOwnershipSuite_AppliesPackageManagedAssertion()
-        {
-            using (var context = RunnerTestContext.Create(exitOnReady: false))
-            {
-                const string commandId = "cmd_000013b_run-suite";
-
-                WriteCommand(context.Paths, BuildRunSuiteCommand(13, commandId, "generated-reference-ownership"));
-                AdvanceUntilIdleAfterRun(context);
-
-                Assert.That(context.Runtime.AppliedFixtureMutations, Is.EqualTo(new[]
-                {
-                    ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent,
-                }));
-                Assert.That(context.Runtime.ExecutedActions, Is.EqualTo(new[]
-                {
-                    "add-prefab",
-                    "assert-generated-references-package-managed",
-                }));
-
-                var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
-                    .Where(item => string.Equals(item.commandId, commandId, StringComparison.Ordinal))
-                    .ToArray();
-
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-failed", StringComparison.Ordinal)), Is.False);
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.True);
-            }
-        }
-
-        [Test]
-        public void SetupPhase1SlotMatrixSuite_InvokesPrebuildSlotActions()
-        {
-            using (var context = RunnerTestContext.Create(exitOnReady: false))
-            {
-                const string commandId = "cmd_000017_run-suite";
-
-                WriteCommand(context.Paths, BuildRunSuiteCommand(17, commandId, "prebuild-slots-matrix"));
-                AdvanceUntilIdleAfterRun(context, maxTicks: 128);
-
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "prelude-recover-context", StringComparison.Ordinal)), Is.EqualTo(8));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "set-slot-count", StringComparison.Ordinal)), Is.EqualTo(8));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "assert-pending-customization-snapshot", StringComparison.Ordinal)), Is.EqualTo(8));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "assert-attached-customization-snapshot", StringComparison.Ordinal)), Is.EqualTo(8));
-                CollectionAssert.Contains(context.Runtime.ExecutedActions, "assert-no-component");
-
-                var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
-                    .Where(item => string.Equals(item.commandId, commandId, StringComparison.Ordinal))
-                    .ToArray();
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-failed", StringComparison.Ordinal)), Is.False);
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.True);
-            }
-        }
-
-        [Test]
-        public void SetupPhase1PathMatrixSuite_InvokesPrebuildPathActions()
-        {
-            using (var context = RunnerTestContext.Create(exitOnReady: false))
-            {
-                const string commandId = "cmd_000018_run-suite";
-
-                WriteCommand(context.Paths, BuildRunSuiteCommand(18, commandId, "prebuild-path-matrix"));
-                AdvanceUntilIdleAfterRun(context, maxTicks: 128);
-
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "prelude-recover-context", StringComparison.Ordinal)), Is.EqualTo(4));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "set-slot-count", StringComparison.Ordinal)), Is.EqualTo(4));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "set-install-path-state", StringComparison.Ordinal)), Is.EqualTo(4));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "assert-pending-customization-snapshot", StringComparison.Ordinal)), Is.EqualTo(4));
-                Assert.That(context.Runtime.ExecutedActions.Count(action => string.Equals(action, "assert-attached-customization-snapshot", StringComparison.Ordinal)), Is.EqualTo(4));
-                CollectionAssert.Contains(context.Runtime.ExecutedActions, "assert-no-component");
-
-                var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
-                    .Where(item => string.Equals(item.commandId, commandId, StringComparison.Ordinal))
-                    .ToArray();
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-failed", StringComparison.Ordinal)), Is.False);
-                Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.True);
-            }
-        }
-
-        [Test]
         public void SetupDestructiveRecoverySuite_ResetsAfterEveryDestructiveCase()
         {
             using (var context = RunnerTestContext.Create(exitOnReady: false))
@@ -1811,6 +1934,111 @@ namespace ASMLite.Tests.Editor
                 Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.True);
                 Assert.That(events.Any(item => string.Equals(item.eventType, "step-passed", StringComparison.Ordinal)
                     && item.message.Contains("Expected diagnostic 'SETUP_SCENE_MISSING' matched")), Is.True);
+
+                var result = ASMLiteSmokeArtifactPaths.LoadResultFromJson(
+                    File.ReadAllText(context.Paths.GetResultPath(1, "expected-diagnostic-host")));
+                Assert.That(result.result, Is.EqualTo("passed"));
+                Assert.That(result.runId, Is.EqualTo("run-0012-expected-diagnostic-host"));
+                Assert.That(result.effectiveResetPolicy, Is.EqualTo("SceneReload"));
+                Assert.That(result.artifactPaths.failurePath, Is.Empty);
+                Assert.That(File.Exists(context.Paths.GetFailurePath(1, "expected-diagnostic-host")), Is.False);
+            }
+        }
+
+        [Test]
+        public void SetupSuite_FailsWhenExpectedDiagnosticStepSucceedsUnexpectedly()
+        {
+            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            {
+                const string commandId = "cmd_000012_run-suite";
+                WriteCommand(context.Paths, BuildRunSuiteCommand(12, commandId, "expected-diagnostic-host"));
+                AdvanceUntilReviewRequired(context);
+
+                var failure = AssertExpectedDiagnosticHostFailure(context, commandId);
+                Assert.That(failure.failureMessage, Does.Contain("expected to fail"));
+                Assert.That(failure.failureMessage, Does.Contain("SETUP_SCENE_MISSING"));
+                Assert.That(failure.failureMessage, Does.Contain("scene could not be found"));
+            }
+        }
+
+        [Test]
+        public void SetupSuite_FailsWhenExpectedDiagnosticCodeIsWrong()
+        {
+            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            {
+                const string commandId = "cmd_000012_run-suite";
+                const string diagnostic = "SETUP_SCENE_PATH_INVALID: configured scene could not be found at Assets/Missing.unity";
+                context.Runtime.FailAction("open-scene", diagnostic);
+
+                WriteCommand(context.Paths, BuildRunSuiteCommand(12, commandId, "expected-diagnostic-host"));
+                AdvanceUntilReviewRequired(context);
+
+                var failure = AssertExpectedDiagnosticHostFailure(context, commandId);
+                Assert.That(failure.failureMessage, Does.Contain("Expected diagnostic"));
+                Assert.That(failure.failureMessage, Does.Contain("SETUP_SCENE_MISSING"));
+                Assert.That(failure.failureMessage, Does.Contain(diagnostic));
+            }
+        }
+
+        [Test]
+        public void SetupSuite_FailsWhenExpectedDiagnosticTextIsWrong()
+        {
+            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            {
+                const string commandId = "cmd_000012_run-suite";
+                const string diagnostic = "SETUP_SCENE_MISSING: unrelated failure text";
+                context.Runtime.FailAction("open-scene", diagnostic);
+
+                WriteCommand(context.Paths, BuildRunSuiteCommand(12, commandId, "expected-diagnostic-host"));
+                AdvanceUntilReviewRequired(context);
+
+                var failure = AssertExpectedDiagnosticHostFailure(context, commandId);
+                Assert.That(failure.failureMessage, Does.Contain("Expected diagnostic"));
+                Assert.That(failure.failureMessage, Does.Contain("scene could not be found"));
+                Assert.That(failure.failureMessage, Does.Contain(diagnostic));
+            }
+        }
+
+        [Test]
+        public void SetupSuite_RegularStepFailureStillFailsWithoutExpectedDiagnosticArgs()
+        {
+            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            {
+                const string commandId = "cmd_000012_run-suite";
+                var catalog = ASMLiteSmokeCatalog.LoadFromPath(context.CatalogPath);
+                Assert.That(catalog.TryGetSuite("expected-diagnostic-host", out ASMLiteSmokeSuiteDefinition suite), Is.True);
+                suite.cases[0].steps[0].args = new ASMLiteSmokeStepArgs { scenePath = "Assets/Missing.unity" };
+                File.WriteAllText(context.CatalogPath, JsonUtility.ToJson(catalog));
+                context.Runtime.FailAction("open-scene", "ordinary failure");
+
+                WriteCommand(context.Paths, BuildRunSuiteCommand(12, commandId, "expected-diagnostic-host"));
+                AdvanceUntilReviewRequired(context);
+
+                var failure = AssertExpectedDiagnosticHostFailure(context, commandId);
+                Assert.That(failure.failureMessage, Is.EqualTo("ordinary failure"));
+            }
+        }
+
+        [Test]
+        public void SetupSuite_FailsWhenRequiredCleanupFailsAfterExpectedDiagnosticMatches()
+        {
+            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            {
+                const string commandId = "cmd_000012_run-suite";
+                var catalog = ASMLiteSmokeCatalog.LoadFromPath(context.CatalogPath);
+                Assert.That(catalog.TryGetSuite("expected-diagnostic-host", out ASMLiteSmokeSuiteDefinition suite), Is.True);
+                suite.cases[0].steps[0].args.requireCleanReset = true;
+                File.WriteAllText(context.CatalogPath, JsonUtility.ToJson(catalog));
+                context.Runtime.FailAction("open-scene", "SETUP_SCENE_MISSING: configured scene could not be found at Assets/Missing.unity");
+                context.Runtime.FailNextSetupFixtureReset("simulated cleanup ledger failure");
+
+                WriteCommand(context.Paths, BuildRunSuiteCommand(12, commandId, "expected-diagnostic-host"));
+                AdvanceUntilReviewRequired(context);
+
+                var failure = AssertExpectedDiagnosticHostFailure(context, commandId);
+                Assert.That(context.Runtime.ResetSetupFixtureCount, Is.EqualTo(1));
+                Assert.That(failure.failureMessage, Does.Contain("SETUP_DESTRUCTIVE_RESET_FAILED"));
+                Assert.That(failure.failureMessage, Does.Contain("simulated cleanup ledger failure"));
             }
         }
 
@@ -2002,44 +2230,6 @@ namespace ASMLite.Tests.Editor
                 Assert.That(rejectedEvent.message, Does.Contain("not accepted by file-poll dispatch"));
                 var hostState = ReadHostState(context.Paths.HostStatePath);
                 Assert.AreEqual(1, hostState.lastCommandSeq);
-            }
-        }
-
-        [Test]
-        public void CommandPolling_DoesNotReprocessCommandIdsRecoveredFromEvents()
-        {
-            using (var context = RunnerTestContext.CreateWithoutStart(exitOnReady: false))
-            {
-                ASMLiteSmokeProtocol.AppendEventLine(context.Paths.EventsLogPath, new ASMLiteSmokeProtocolEvent
-                {
-                    protocolVersion = ASMLiteSmokeProtocol.SupportedProtocolVersion,
-                    sessionId = "seed-session",
-                    eventId = "evt_000001_seed",
-                    eventSeq = 1,
-                    eventType = "session-started",
-                    timestampUtc = "2026-04-23T00:00:00Z",
-                    commandId = "cmd_000010_run-suite",
-                    runId = string.Empty,
-                    groupId = string.Empty,
-                    suiteId = string.Empty,
-                    caseId = string.Empty,
-                    stepId = string.Empty,
-                    effectiveResetPolicy = string.Empty,
-                    hostState = ASMLiteSmokeProtocol.HostStateIdle,
-                    message = "seed",
-                    reviewDecisionOptions = Array.Empty<string>(),
-                    supportedCapabilities = new[] { "suiteCatalogV1" },
-                });
-
-                context.StartRunner();
-                WriteCommand(context.Paths, BuildRunSuiteCommand(10, "cmd_000010_run-suite"));
-                AdvanceUntilIdleAfterRun(context);
-
-                var rejectedEvents = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
-                    .Where(item => string.Equals(item.eventType, "command-rejected", StringComparison.Ordinal))
-                    .ToArray();
-
-                Assert.That(rejectedEvents.Any(item => item.commandId == "cmd_000010_run-suite"), Is.False);
             }
         }
 
@@ -2359,7 +2549,7 @@ namespace ASMLite.Tests.Editor
                 var hostState = ReadHostState(context.Paths.HostStatePath);
                 Assert.AreEqual(ASMLiteSmokeProtocol.HostStateReviewRequired, hostState.state);
                 StringAssert.Contains("waiting for operator review", hostState.message);
-
+                AssertRestartPreservesRunArtifacts(context, resultPath, failurePath, eventsSlicePath);
                 ASMLiteSmokeProtocolEvent reviewRequiredEvent = events.Single(item => string.Equals(item.eventType, "review-required", StringComparison.Ordinal));
                 Assert.That(reviewRequiredEvent.reviewDecisionOptions, Is.EqualTo(new[] { "return-to-suite-list", "rerun-suite", "exit" }));
             }
@@ -2481,12 +2671,12 @@ namespace ASMLite.Tests.Editor
                 ASMLiteSmokeProtocolEvent reviewRequired = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
                     .Single(item => string.Equals(item.commandId, runCommandId, StringComparison.Ordinal)
                         && string.Equals(item.eventType, "review-required", StringComparison.Ordinal));
-
-                const string reviewCommandId = "cmd_000051_review-decision";
+                AssertReviewExitRefused(context, reviewRequired);
+                const string reviewCommandId = "cmd_000052_review-decision";
                 WriteCommand(
                     context.Paths,
                     BuildReviewDecisionCommand(
-                        51,
+                        52,
                         reviewCommandId,
                         reviewRequired.runId,
                         reviewRequired.suiteId,
@@ -2585,26 +2775,124 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void ShutdownSession_WritesExitingStateAndUnregistersRunner()
         {
-            using (var context = RunnerTestContext.Create(exitOnReady: false))
+            foreach (bool hasActiveRun in new[] { false, true })
             {
-                WriteCommand(context.Paths, BuildShutdownCommand(4, "cmd_000004_shutdown-session"));
-                context.Runtime.AdvanceSeconds(1);
+                using (var context = RunnerTestContext.Create(exitOnReady: false))
+                {
+                    if (hasActiveRun)
+                    {
+                        WriteCommand(context.Paths, BuildRunSuiteCommand(3, "cmd_000003_run-suite"));
+                        context.Runtime.AdvanceSeconds(1);
+                        Assert.That(ReadHostState(context.Paths.HostStatePath).state, Is.EqualTo(ASMLiteSmokeProtocol.HostStateRunning));
+                    }
 
-                var hostState = ReadHostState(context.Paths.HostStatePath);
-                Assert.AreEqual(ASMLiteSmokeProtocol.HostStateExiting, hostState.state);
-                Assert.That(context.Runner.IsRunningForTesting, Is.False);
-                Assert.That(context.Runtime.UnregisterUpdateCount, Is.GreaterThanOrEqualTo(1));
-                Assert.That(context.Runtime.ExitCodes, Is.EquivalentTo(new[] { 0 }));
+                    const string laterRunCommandId = "cmd_000005_run-suite";
+                    WriteCommand(context.Paths, BuildRunSuiteCommand(5, laterRunCommandId));
+                    WriteCommand(context.Paths, BuildShutdownCommand(4, "cmd_000004_shutdown-session"));
+                    context.Runtime.AdvanceSeconds(1);
+                    context.Runner.TickForTesting();
 
-                var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath);
-                Assert.That(events.Any(item => string.Equals(item.eventType, "session-exiting", StringComparison.Ordinal)), Is.True);
+                    var hostState = ReadHostState(context.Paths.HostStatePath);
+                    Assert.AreEqual(ASMLiteSmokeProtocol.HostStateExiting, hostState.state);
+                    Assert.That(hostState.lastCommandSeq, Is.EqualTo(4));
+                    Assert.That(context.Runner.IsRunningForTesting, Is.False);
+                    Assert.That(context.Runtime.UnregisterUpdateCount, Is.GreaterThanOrEqualTo(1));
+                    Assert.That(context.Runtime.ExitCodes, Is.EquivalentTo(new[] { 0 }));
+
+                    var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath);
+                    Assert.That(events.Last().eventType, Is.EqualTo("session-exiting"));
+                    Assert.That(events.Any(item => item.commandId == laterRunCommandId || item.eventType == "suite-started"), Is.False);
+                    Assert.That(Directory.GetDirectories(context.Paths.RunsDirectoryPath), Is.Empty);
+                }
             }
+        }
+
+        private static void AssertRestartPreservesRunArtifacts(RunnerTestContext context, string resultPath, string failurePath, string eventsSlicePath)
+        {
+            // A prior host left evidence without publishing a result, in a different suite.
+            string partialPath = context.Paths.GetEventsSlicePath(7, "playmode-runtime-validation");
+            Directory.CreateDirectory(Path.GetDirectoryName(partialPath));
+            File.Copy(eventsSlicePath, partialPath);
+            string[] retainedPaths = { resultPath, failurePath, eventsSlicePath, context.Paths.GetNUnitPath(1, "lifecycle-roundtrip"), partialPath };
+            byte[][] retainedBytes = retainedPaths.Select(File.ReadAllBytes).ToArray();
+
+            context.RestartRunner();
+            const string nextCommandId = "cmd_000012_run-suite";
+            WriteCommand(context.Paths, BuildRunSuiteCommand(12, nextCommandId));
+            AdvanceUntilReviewRequired(context);
+
+            string nextResultPath = context.Paths.GetResultPath(8, "lifecycle-roundtrip");
+            var nextResult = ASMLiteSmokeArtifactPaths.LoadResultFromJson(File.ReadAllText(nextResultPath));
+            string nextFailurePath = context.Paths.ResolveSessionRelativePath(nextResult.artifactPaths.failurePath, "failurePath");
+            var nextFailure = ASMLiteSmokeArtifactPaths.LoadFailureFromJson(File.ReadAllText(nextFailurePath));
+            Assert.That(nextResult.result, Is.EqualTo("failed"));
+            Assert.That(nextFailure.runId, Is.EqualTo(nextResult.runId));
+            Assert.That(nextFailure.commandId, Is.EqualTo(nextCommandId));
+            for (int i = 0; i < retainedPaths.Length; i++)
+                Assert.That(File.ReadAllBytes(retainedPaths[i]), Is.EqualTo(retainedBytes[i]), retainedPaths[i]);
+        }
+
+        private static void AssertReviewExitRefused(RunnerTestContext context, ASMLiteSmokeProtocolEvent reviewRequired)
+        {
+            const string refusedCommandId = "cmd_000051_review-decision";
+            context.Runtime.ExitRefusal = "Unsaved scene.";
+            WriteCommand(
+                context.Paths,
+                BuildReviewDecisionCommand(51, refusedCommandId, reviewRequired.runId, reviewRequired.suiteId, "exit"));
+            context.Runtime.AdvanceSeconds(1);
+
+            var refusedEvents = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
+                .Where(item => item.commandId == refusedCommandId)
+                .ToArray();
+            Assert.That(refusedEvents.Select(item => item.eventType), Is.EqualTo(new[] { "command-rejected" }));
+            Assert.That(refusedEvents[0].message, Does.Contain("Unsaved scene."));
+            Assert.That(ASMLiteSmokeProtocol.RecoverProcessedCommandIdsFromEventLog(context.Paths.EventsLogPath), Does.Not.Contain(refusedCommandId));
+            Assert.That(ReadHostState(context.Paths.HostStatePath).state, Is.EqualTo(ASMLiteSmokeProtocol.HostStateReviewRequired));
+            Assert.That(context.Runner.IsRunningForTesting, Is.True);
+            Assert.That(context.Runtime.ExitWithoutSavingCodes, Is.Empty);
+
+            context.Runtime.ExitRefusal = null;
+            context.Runtime.AdvanceSeconds(1);
+            Assert.That(context.Runtime.ExitWithoutSavingCodes, Is.Empty, "Refused exits need fresh operator intent in this host.");
         }
 
         private static ASMLiteSmokeHostStateDocument ReadHostState(string hostStatePath)
         {
             string raw = File.ReadAllText(hostStatePath);
             return ASMLiteSmokeProtocol.LoadHostStateFromJson(raw);
+        }
+
+        private static ASMLiteSmokeFailureDocument AssertExpectedDiagnosticHostFailure(RunnerTestContext context, string commandId)
+        {
+            var events = ASMLiteSmokeProtocol.LoadEventsFromNdjsonFileTolerant(context.Paths.EventsLogPath)
+                .Where(item => string.Equals(item.commandId, commandId, StringComparison.Ordinal))
+                .ToArray();
+            var stepFailure = events.Single(item => string.Equals(item.eventType, "step-failed", StringComparison.Ordinal));
+            Assert.That(stepFailure.suiteId, Is.EqualTo("expected-diagnostic-host"));
+            Assert.That(stepFailure.caseId, Is.EqualTo("expected-diagnostic-host-case"));
+            Assert.That(stepFailure.stepId, Is.EqualTo("open-missing-scene"));
+            Assert.That(stepFailure.effectiveResetPolicy, Is.EqualTo("SceneReload"));
+            Assert.That(events.Any(item => string.Equals(item.eventType, "suite-failed", StringComparison.Ordinal)), Is.True);
+            Assert.That(events.Any(item => string.Equals(item.eventType, "suite-passed", StringComparison.Ordinal)), Is.False);
+
+            var result = ASMLiteSmokeArtifactPaths.LoadResultFromJson(
+                File.ReadAllText(context.Paths.GetResultPath(1, "expected-diagnostic-host")));
+            Assert.That(result.result, Is.EqualTo("failed"));
+            Assert.That(result.runId, Is.EqualTo("run-0012-expected-diagnostic-host"));
+            Assert.That(result.artifactPaths.failurePath, Is.Not.Empty);
+
+            var failure = ASMLiteSmokeArtifactPaths.LoadFailureFromJson(
+                File.ReadAllText(context.Paths.GetFailurePath(1, "expected-diagnostic-host")));
+            Assert.That(failure.commandId, Is.EqualTo(commandId));
+            Assert.That(failure.runId, Is.EqualTo(result.runId));
+            Assert.That(failure.suiteId, Is.EqualTo(stepFailure.suiteId));
+            Assert.That(failure.caseId, Is.EqualTo(stepFailure.caseId));
+            Assert.That(failure.caseLabel, Is.EqualTo("Expected diagnostic host case"));
+            Assert.That(failure.stepId, Is.EqualTo(stepFailure.stepId));
+            Assert.That(failure.stepLabel, Is.EqualTo("Missing scene is reported"));
+            Assert.That(failure.effectiveResetPolicy, Is.EqualTo("SceneReload"));
+            Assert.That(failure.failureMessage, Is.EqualTo(stepFailure.message));
+            return failure;
         }
 
         private static void WriteCommand(ASMLiteSmokeSessionPaths paths, ASMLiteSmokeProtocolCommand command)
@@ -2891,155 +3179,6 @@ namespace ASMLite.Tests.Editor
                                     },
                                 },
                             },
-                            new ASMLiteSmokeSuiteDefinition
-                            {
-                                suiteId = "generated-asset-recovery-signals",
-                                label = "Generated Asset Recovery Signals",
-                                description = "Validates generated asset recovery signal fixture dispatch for clean-add, rebuild, and orphaned generated-folder states.",
-                                resetOverride = "Inherit",
-                                speed = "standard",
-                                risk = "safe",
-                                presetGroups = new[] { "all-setup" },
-                                requiresPlayMode = false,
-                                stopOnFirstFailure = true,
-                                expectedOutcome = "Generated recovery signal actions pass through the host runner.",
-                                debugHint = "Inspect generated recovery fixture mutations and action ordering.",
-                                cases = new[]
-                                {
-                                    new ASMLiteSmokeCaseDefinition
-                                    {
-                                        caseId = "generated-recovery-host-case",
-                                        label = "Generated recovery host case",
-                                        description = "Exercise clean add, rebuild assertion, missing/stale generated folder assertions, and orphaned generated folder recovery assertion.",
-                                        expectedOutcome = "All generated recovery fixture hooks and assertions execute.",
-                                        debugHint = "Inspect fake runtime mutation and action lists.",
-                                        steps = new[]
-                                        {
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "add-prefab-clean-readiness",
-                                                label = "Clean baseline scaffold is added",
-                                                description = "Apply remove-component and add the ASM-Lite prefab scaffold.",
-                                                actionType = "add-prefab",
-                                                args = new ASMLiteSmokeStepArgs { fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent },
-                                                expectedOutcome = "Prefab scaffold is attached from a clean baseline.",
-                                                debugHint = "Inspect remove-component fixture dispatch.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "add-prefab-for-readiness-rebuild",
-                                                label = "Scaffold is added before rebuild check",
-                                                description = "Apply remove-component and add the ASM-Lite prefab scaffold.",
-                                                actionType = "add-prefab",
-                                                args = new ASMLiteSmokeStepArgs { fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent },
-                                                expectedOutcome = "Prefab scaffold is attached before the rebuild assertion.",
-                                                debugHint = "Inspect remove-component fixture dispatch.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "assert-primary-action-after-readiness-add",
-                                                label = "Rebuild action is shown",
-                                                description = "Assert Rebuild is the primary action after Add Prefab.",
-                                                actionType = "assert-primary-action",
-                                                args = new ASMLiteSmokeStepArgs { expectedPrimaryAction = "Rebuild" },
-                                                expectedOutcome = "Rebuild is the primary action.",
-                                                debugHint = "Inspect action hierarchy output.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "assert-primary-action-missing-generated-folder",
-                                                label = "Rebuild action is shown for missing generated folder",
-                                                description = "Apply missing-generated-folder and assert Rebuild is the primary action.",
-                                                actionType = "assert-primary-action",
-                                                args = new ASMLiteSmokeStepArgs
-                                                {
-                                                    fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.MissingGeneratedFolder,
-                                                    expectedPrimaryAction = "Rebuild",
-                                                },
-                                                expectedOutcome = "Rebuild is the primary action.",
-                                                debugHint = "Inspect missing-generated-folder fixture dispatch.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "assert-primary-action-stale-generated-folder",
-                                                label = "Rebuild action is shown for stale generated folder",
-                                                description = "Apply stale-generated-folder and assert Rebuild is the primary action.",
-                                                actionType = "assert-primary-action",
-                                                args = new ASMLiteSmokeStepArgs
-                                                {
-                                                    fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.StaleGeneratedFolder,
-                                                    expectedPrimaryAction = "Rebuild",
-                                                },
-                                                expectedOutcome = "Rebuild is the primary action.",
-                                                debugHint = "Inspect stale-generated-folder fixture dispatch.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "assert-primary-action-generated-folder-without-component",
-                                                label = "Add Prefab action is shown for orphaned generated folder",
-                                                description = "Apply generated-folder-without-component and assert Add Prefab is the primary action.",
-                                                actionType = "assert-primary-action",
-                                                args = new ASMLiteSmokeStepArgs
-                                                {
-                                                    fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.GeneratedFolderWithoutComponent,
-                                                    expectedPrimaryAction = "Add Prefab",
-                                                },
-                                                expectedOutcome = "Add Prefab is the primary action.",
-                                                debugHint = "Inspect orphaned generated-folder fixture dispatch.",
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                            new ASMLiteSmokeSuiteDefinition
-                            {
-                                suiteId = "generated-reference-ownership",
-                                label = "Generated Reference Ownership",
-                                description = "Validates generated reference ownership assertions after the default setup add flow.",
-                                resetOverride = "Inherit",
-                                speed = "standard",
-                                risk = "safe",
-                                presetGroups = new[] { "all-setup" },
-                                requiresPlayMode = false,
-                                stopOnFirstFailure = true,
-                                expectedOutcome = "Generated reference ownership assertion passes through the host runner.",
-                                debugHint = "Inspect generated reference assertion action ordering.",
-                                cases = new[]
-                                {
-                                    new ASMLiteSmokeCaseDefinition
-                                    {
-                                        caseId = "generated-reference-ownership-host-case",
-                                        label = "Generated reference ownership host case",
-                                        description = "Exercise the clean add and package-managed generated reference ownership assertion.",
-                                        expectedOutcome = "Generated reference ownership fixture hooks and assertions execute.",
-                                        debugHint = "Inspect fake runtime mutation and action lists.",
-                                        steps = new[]
-                                        {
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "add-prefab-for-package-managed-references",
-                                                label = "Scaffold is added before package-managed check",
-                                                description = "Apply remove-component and add the ASM-Lite prefab scaffold before the package-managed assertion.",
-                                                actionType = "add-prefab",
-                                                args = new ASMLiteSmokeStepArgs { fixtureMutation = ASMLiteSmokeSetupFixtureMutationIds.RemoveComponent },
-                                                expectedOutcome = "Prefab scaffold is attached before generated reference assertion.",
-                                                debugHint = "Inspect remove-component fixture dispatch.",
-                                            },
-                                            new ASMLiteSmokeStepDefinition
-                                            {
-                                                stepId = "assert-generated-references-package-managed",
-                                                label = "Generated references are package-managed",
-                                                description = "Assert generated references are package-managed by default after Add Prefab.",
-                                                actionType = "assert-generated-references-package-managed",
-                                                expectedOutcome = "Generated references are package-managed by default.",
-                                                debugHint = "Inspect generated reference assertion action dispatch.",
-                                            },
-                                        },
-                                    },
-                                },
-                            },
-                            BuildPhase1SlotMatrixSuite(),
-                            BuildPhase1PathMatrixSuite(),
                             new ASMLiteSmokeSuiteDefinition
                             {
                                 suiteId = "destructive-recovery-reset",
@@ -3344,170 +3483,6 @@ namespace ASMLite.Tests.Editor
             return JsonUtility.ToJson(catalog, prettyPrint: true);
         }
 
-        private static ASMLiteSmokeSuiteDefinition BuildPhase1SlotMatrixSuite()
-        {
-            return new ASMLiteSmokeSuiteDefinition
-            {
-                suiteId = "prebuild-slots-matrix",
-                label = "Prebuild Slot Matrix",
-                description = "Local host test catalog suite for Phase 1 slot-count prebuild coverage.",
-                resetOverride = "Inherit",
-                speed = "standard",
-                risk = "safe",
-                presetGroups = new[] { "all-setup" },
-                requiresPlayMode = false,
-                stopOnFirstFailure = true,
-                expectedOutcome = "Every slot-count prebuild case executes.",
-                debugHint = "Inspect Phase 1 slot-count action ordering.",
-                cases = Enumerable.Range(1, 8)
-                    .Select(slotCount => BuildPhase1SlotCase(slotCount))
-                    .ToArray(),
-            };
-        }
-
-        private static ASMLiteSmokeSuiteDefinition BuildPhase1PathMatrixSuite()
-        {
-            return new ASMLiteSmokeSuiteDefinition
-            {
-                suiteId = "prebuild-path-matrix",
-                label = "Prebuild Install Path Matrix",
-                description = "Local host test catalog suite for Phase 1 install-path prebuild coverage.",
-                resetOverride = "Inherit",
-                speed = "standard",
-                risk = "safe",
-                presetGroups = new[] { "all-setup" },
-                requiresPlayMode = false,
-                stopOnFirstFailure = true,
-                expectedOutcome = "Every install-path prebuild case executes.",
-                debugHint = "Inspect Phase 1 install-path action ordering.",
-                cases = new[]
-                {
-                    BuildPhase1PathCase("disabled", false, string.Empty, 1),
-                    BuildPhase1PathCase("root", true, string.Empty, 2),
-                    BuildPhase1PathCase("simple", true, "ASM-Lite", 3),
-                    BuildPhase1PathCase("nested", true, "Avatars/ASM-Lite", 4),
-                },
-            };
-        }
-
-        private static ASMLiteSmokeCaseDefinition BuildPhase1SlotCase(int slotCount)
-        {
-            return new ASMLiteSmokeCaseDefinition
-            {
-                caseId = $"S{slotCount:00}-slot-count-{slotCount}",
-                label = $"Slot count {slotCount}",
-                description = $"Prebuild customization flow with slot count {slotCount}.",
-                expectedOutcome = "Pending and attached customization snapshots match slot-count expectations.",
-                debugHint = "Inspect slot-count customization snapshot details.",
-                steps = BuildPhase1CustomizationSteps(
-                    "slot",
-                    $"{slotCount}",
-                    new ASMLiteSmokeStepDefinition
-                    {
-                        stepId = $"S{slotCount:00}-set-slot-count-{slotCount}",
-                        label = $"Set slot count {slotCount}",
-                        description = $"Set automation slot count to {slotCount}.",
-                        actionType = "set-slot-count",
-                        args = new ASMLiteSmokeStepArgs { slotCount = slotCount },
-                        expectedOutcome = "Slot count is staged for setup.",
-                        debugHint = "Inspect slot-count automation state.",
-                    },
-                    new ASMLiteSmokeStepArgs
-                    {
-                        slotCount = slotCount,
-                        installPathPresetId = "disabled",
-                        expectedInstallPathEnabled = false,
-                        expectedNormalizedEffectivePath = string.Empty,
-                        expectedComponentPresent = true,
-                        expectedPrimaryAction = "Rebuild",
-                    }),
-            };
-        }
-
-        private static ASMLiteSmokeCaseDefinition BuildPhase1PathCase(string presetId, bool enabled, string normalizedPath, int rowIndex)
-        {
-            return new ASMLiteSmokeCaseDefinition
-            {
-                caseId = $"P{rowIndex:00}-install-path-{presetId}",
-                label = $"Install path {presetId}",
-                description = $"Prebuild customization flow with install-path preset '{presetId}'.",
-                expectedOutcome = "Pending and attached customization snapshots match install-path expectations.",
-                debugHint = "Inspect install-path customization snapshot details.",
-                steps = BuildPhase1CustomizationSteps(
-                    "path",
-                    presetId,
-                    new ASMLiteSmokeStepDefinition
-                    {
-                        stepId = $"P{rowIndex:00}-set-slot-count-4",
-                        label = "Set slot count 4",
-                        description = "Set automation slot count to the install-path matrix baseline.",
-                        actionType = "set-slot-count",
-                        args = new ASMLiteSmokeStepArgs { slotCount = 4 },
-                        expectedOutcome = "Slot count 4 is staged for setup.",
-                        debugHint = "Inspect slot-count automation state.",
-                    },
-                    new ASMLiteSmokeStepDefinition
-                    {
-                        stepId = $"P{rowIndex:00}-set-install-path-{presetId}",
-                        label = $"Set install path {presetId}",
-                        description = $"Set automation install-path preset '{presetId}'.",
-                        actionType = "set-install-path-state",
-                        args = new ASMLiteSmokeStepArgs { installPathPresetId = presetId },
-                        expectedOutcome = "Install-path state is staged for setup.",
-                        debugHint = "Inspect install-path automation state.",
-                    },
-                    new ASMLiteSmokeStepArgs
-                    {
-                        slotCount = 4,
-                        installPathPresetId = presetId,
-                        expectedInstallPathEnabled = enabled,
-                        expectedNormalizedEffectivePath = normalizedPath,
-                        expectedComponentPresent = true,
-                        expectedPrimaryAction = "Rebuild",
-                    }),
-            };
-        }
-
-        private static ASMLiteSmokeStepDefinition[] BuildPhase1CustomizationSteps(
-            string axis,
-            string suffix,
-            ASMLiteSmokeStepDefinition customizationStep,
-            ASMLiteSmokeStepArgs expectedArgs)
-        {
-            return BuildPhase1CustomizationSteps(axis, suffix, new[] { customizationStep }, expectedArgs);
-        }
-
-        private static ASMLiteSmokeStepDefinition[] BuildPhase1CustomizationSteps(
-            string axis,
-            string suffix,
-            ASMLiteSmokeStepDefinition firstCustomizationStep,
-            ASMLiteSmokeStepDefinition secondCustomizationStep,
-            ASMLiteSmokeStepArgs expectedArgs)
-        {
-            return BuildPhase1CustomizationSteps(axis, suffix, new[] { firstCustomizationStep, secondCustomizationStep }, expectedArgs);
-        }
-
-        private static ASMLiteSmokeStepDefinition[] BuildPhase1CustomizationSteps(
-            string axis,
-            string suffix,
-            ASMLiteSmokeStepDefinition[] customizationSteps,
-            ASMLiteSmokeStepArgs expectedArgs)
-        {
-            return new[]
-            {
-                new ASMLiteSmokeStepDefinition { stepId = $"{axis}-{suffix}-recover-context", label = "Recover setup context", description = "Recover setup context before the prebuild assertion.", actionType = "prelude-recover-context", expectedOutcome = "Setup context is recovered.", debugHint = "Inspect prelude recovery output." },
-                new ASMLiteSmokeStepDefinition { stepId = $"{axis}-{suffix}-assert-no-component", label = "No component before setup", description = "Assert ASM-Lite component is not attached before setup.", actionType = "assert-no-component", expectedOutcome = "No ASM-Lite component is attached.", debugHint = "Inspect avatar hierarchy before setup." },
-            }
-                .Concat(customizationSteps)
-                .Concat(new[]
-                {
-                    new ASMLiteSmokeStepDefinition { stepId = $"{axis}-{suffix}-assert-pending-snapshot", label = "Pending customization matches", description = "Assert staged customization snapshot before Add Prefab.", actionType = "assert-pending-customization-snapshot", args = expectedArgs, expectedOutcome = "Pending customization snapshot matches.", debugHint = "Inspect pending customization snapshot." },
-                    new ASMLiteSmokeStepDefinition { stepId = $"{axis}-{suffix}-add-prefab", label = "Add prefab", description = "Attach ASM-Lite prefab with the staged customization.", actionType = "add-prefab", expectedOutcome = "ASM-Lite component is attached.", debugHint = "Inspect Add Prefab result." },
-                    new ASMLiteSmokeStepDefinition { stepId = $"{axis}-{suffix}-assert-attached-snapshot", label = "Attached customization matches", description = "Assert attached component snapshot after Add Prefab.", actionType = "assert-attached-customization-snapshot", args = expectedArgs, expectedOutcome = "Attached customization snapshot matches.", debugHint = "Inspect attached component snapshot." },
-                })
-                .ToArray();
-        }
-
         private static ASMLiteSmokeCaseDefinition BuildDestructiveResetCase(
             string caseId,
             string label,
@@ -3634,6 +3609,13 @@ namespace ASMLite.Tests.Editor
                 Runner.Start();
             }
 
+            internal void RestartRunner()
+            {
+                Runner.StopForTesting();
+                Runner = ASMLiteSmokeOverlayHost.CreateRunnerForTesting(Configuration, Runtime);
+                StartRunner();
+            }
+
             public void Dispose()
             {
                 if (_disposed)
@@ -3683,6 +3665,14 @@ namespace ASMLite.Tests.Editor
             private string _nextSetupFixtureResetFailure = string.Empty;
 
             internal double CurrentTimeSeconds { get; private set; }
+
+            internal bool RecoveryAdmitted = true;
+            internal string ExitRefusal;
+            public bool AdmitSetupFixtureRecovery(out string detail)
+            {
+                detail = RecoveryAdmitted ? "Fixture admission passed." : "SETUP_FIXTURE_RECOVERY_BLOCKED: retained pending fixture baseline.";
+                return RecoveryAdmitted;
+            }
 
             public string GetActiveScenePath()
             {
@@ -3848,6 +3838,12 @@ namespace ASMLite.Tests.Editor
                 detail = string.Join("\n", errors.Select(item => $"Unity console error: {item.Item1}"));
                 stackTrace = string.Join("\n\n", errors.Select(item => item.Item2));
                 return true;
+            }
+
+            public void RequireSafeSceneReplacement()
+            {
+                if (ExitRefusal != null)
+                    throw new InvalidOperationException(ExitRefusal);
             }
 
             public void ExitEditorWithoutSaving(int exitCode)

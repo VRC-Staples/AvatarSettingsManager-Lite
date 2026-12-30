@@ -1,0 +1,40 @@
+{
+  "distinct": {
+    "Delivery": 3497,
+    "Lifecycle": 1108,
+    "Listing": 18,
+    "Pipeline": 147,
+    "Presets": 336,
+    "Recovery": 5301,
+    "Smoke": 2745
+  },
+  "inputs": {
+    "Probe.cs": "c9a3c2f5edfc4060f0398f7759d19aa9ca00c710f9367bcf372a1c25ef4bbca8",
+    "Probe.csproj": "e963a755cffde4db034d4dbbe8a0a33da6bb28722b1ea521f855a21669161cd9",
+    "Tools/ci/unity-project/Packages/com.vrchat.avatars/Runtime/VRCSDK/Plugins/VRCSDK3A.dll": "e26286c346a3118072d886baeb6bcfd0cd2f8e06a6c618f9ff98fce6dc1c296c",
+    "Tools/ci/unity-project/UnityManaged/UnityEngine.CoreModule.dll": "88d98feeec42e07bc64e80b520df5c7fe7555ae4a1a8bb07e4ab72e99ef19a37",
+    "check.py": "a9708d7b9cd715b990faea51a2cf91a72e94b1b878db6ef6d78cf3b7751a2bf8",
+    "differential.py": "06c3d22fa1a017f5b42b1b298fcd85190684e938c1c0eaab85658cc71d7799be",
+    "inventory.py": "d4aa8576fe8c1dfc7074f4b6c28e940298088091b802de8e2816dd2f000597fa",
+    "lean/Discovery.lean": "82f4f89284da5e0444b8225025b025c005f0b265a19f0ebf6eea2f772427a5c6",
+    "lean/Gates.lean": "95a073f55c3595bd410a415f4077e4ffc42e5eb8674d3cb23256751b614f6856",
+    "lean/Naming.lean": "3c08d7715d8476043cf1e2b046c27637c978a2762824ab2f714b85878ea141d3",
+    "lean/Ownership.lean": "ff48d3ddbb949516255d5dcc9a0f360f1ab457d13797d0b5f3a03f6d94b43d13",
+    "lean/Slots.lean": "28f3743df102816453b7d36dd3558ec211179e36159345fce38f89c94c0f8aaf",
+    "sources.json": "736b11e89f2531a144a438c7cb65abe3b383879e1f7b7de821a539ddfea74486",
+    "tla/Delivery.cfg": "38ae7e398f0665b3f2da7cd9c09257177ad96cc49260d64f6917ad1cd6ae84f7",
+    "tla/Delivery.tla": "372f6b4bb50ad91b8b1367a2caf275331dfdfcc48965b542c596cc04725fde14",
+    "tla/Lifecycle.cfg": "a4a662b071c8720845eb0456bb19eeefb9e2590f5596cdaea0567235bf011acf",
+    "tla/Lifecycle.tla": "066ffa68edc0b678285aa535d61ed5c2574ce059ea09c9f9afb17eb98f013223",
+    "tla/Listing.cfg": "e4f9b63ba4b9be426287fd8e8b4fe1e526731c065121b114087abf96064c2433",
+    "tla/Listing.tla": "81a494f158024bf2d5405da74d792068619054edeab1d89393616339e2e8b261",
+    "tla/Pipeline.cfg": "f93824546c804584d4330e6188f3fbb869714e7f3ddef1bb4ea181c609323266",
+    "tla/Pipeline.tla": "c51b3588a429bf57ba1c346237df49c8cc9c894957c554e2fced428afe1203ee",
+    "tla/Presets.cfg": "b698f1b578f22ea8c097275f26ada069b446a1985696b94e0afc642c27ea6123",
+    "tla/Presets.tla": "b5a370174838ce142ebb340e71bad2a0b9482315f22b978d8b3db7f0bcc77ce9",
+    "tla/Recovery.cfg": "fa7afe7c18d4f3311cb9be54e5ae32dc509eeb808dff1e455f7fa3892af3e24e",
+    "tla/Recovery.tla": "a352b8c2bd0f640b5062e142132906c2cca977b823e7b6af7c5bcafad2a47952",
+    "tla/Smoke.cfg": "b4a701faae3276d7a1776d22d210bb667594365b3ed350c80e39fa13299ecf3e",
+    "tla/Smoke.tla": "b5eca53bee63774b635ff2bf48375c038565698d4fbabf00a335065ceb56da1e"
+  }
+}

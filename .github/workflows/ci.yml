@@ -12,6 +12,7 @@ on:
     branches:
       - main
       - dev
+      - maintenance
   pull_request:
     branches:
       - main
@@ -138,8 +139,21 @@ jobs:
       - name: Run required-check status helper tests
         run: python3 Tools/ci/tests/validators/test_check_required_statuses.py
 
+      - name: Verify package manifest identity
+        run: python3 Tools/ci/tests/validators/test_package_manifest_identity.py
+
       - name: Validate test suite map parity
         run: python3 Tools/ci/test-suites/validate-suites.py
+
+      - name: Test Unity report verification
+        run: python3 -B Tools/ci/tests/validators/test_verify_unity_editmode_results.py
+
+      - name: Test stock SDK hydration in disposable synthetic fixtures
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+        run: python3 -B Tools/ci/tests/validators/test_hydrate_vrchat_ci_package.py
 
   lint:
     name: Super-Linter
@@ -167,7 +181,7 @@ jobs:
             ${{ github.event_name != 'pull_request' }}
 
           FILTER_REGEX_INCLUDE: >-
-            .*(\.github|Packages/com\.staples\.asm-lite)/.*
+            .*(\.github|Packages/com\.staples\.asm-lite|Tools/formal|\.agents/skills|docs/agents)/.*
 
           VALIDATE_MARKDOWN: true
           VALIDATE_JSON: true
@@ -180,6 +194,86 @@ jobs:
 
           SHELLCHECK_OPTS: >-
             --exclude=SC2086 --exclude=SC2129
+
+  application-contracts:
+    name: Application Contracts (TLC and Lean)
+    runs-on: ubuntu-latest
+    needs: [identity-guard]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned .NET SDK
+        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          global-json-file: Tools/formal/direct-delivery-rollback/global.json
+
+      - name: Prepare pinned verification tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .venv/formal
+          cd .venv/formal
+          curl -fsSL --proto '=https' -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/tlaplus/tlaplus/releases/assets/949717512 -o tla2tools.jar
+          curl -fsSL --proto '=https' -H 'Accept: application/octet-stream' \
+            https://api.github.com/repos/leanprover/lean4/releases/assets/896056344 -o lean.tar.zst
+          echo 'dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  lean.tar.zst' | sha256sum -c -
+          tar --zstd -xf lean.tar.zst
+          echo "$PWD/lean-4.37.1-linux/bin" >> "$GITHUB_PATH"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
+
+      - name: Check source inventory, models, proofs and their negative controls
+        run: python3 -B Tools/formal/application/check.py
+
+      - name: Upload formal receipts and counterexamples
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: application-contracts
+          path: .planning/formal-application/runs/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  direct-delivery-rollback:
+    name: Direct Delivery Rollback Check
+    runs-on: ubuntu-latest
+    needs: [identity-guard]
+    timeout-minutes: 10
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pinned .NET SDK
+        uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
+        with:
+          global-json-file: Tools/formal/direct-delivery-rollback/global.json
+
+      - name: Test receipt preservation and provenance
+        run: python3 -B Tools/formal/direct-delivery-rollback/test_check.py
+
+      - name: Check rollback and reject broken source variants
+        run: python3 Tools/formal/direct-delivery-rollback/check.py --self-test
+
+      - name: Upload immutable check receipts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: direct-delivery-rollback-receipts
+          path: .planning/formal-asset-transaction/runs/*.json
+          include-hidden-files: true
+          if-no-files-found: warn
 
   compile:
     name: "C# Compile (Unity 2022.3.22f1)"
@@ -197,6 +291,11 @@ jobs:
         uses: actions/setup-dotnet@c2fa09f4bde5ebb9d1777cf28262a3eb3db3ced7 # v5.2.0
         with:
           dotnet-version: "8.0.x"
+
+      - name: Hydrate and assert stock VRChat SDK 3.10.2
+        run: |
+          python3 Tools/ci/bin/hydrate-vrchat-ci-package.py \
+            --cache "${RUNNER_TEMP}/asmlite-vrchat-package-cache" --remove-known-ci-shims
 
       - name: Generate .csproj files
         env:
@@ -243,6 +342,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Hydrate and assert stock VRChat SDK 3.10.2
+        run: |
+          python3 Tools/ci/bin/hydrate-vrchat-ci-package.py \
+            --cache "${RUNNER_TEMP}/asmlite-vrchat-package-cache" --remove-known-ci-shims
       - name: Cache Unity Library
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
@@ -344,13 +447,9 @@ jobs:
             exit 1
           fi
 
-          python3 Tools/ci/bin/hydrate-vrchat-ci-package.py
-
-          mkdir -p Tools/ci/unity-project/Assets/Editor
-          cp Tools/ci/unity-project/UnityManaged/VRC.SDKBase.Editor.BuildPipeline.dll \
-            Tools/ci/unity-project/Assets/Editor/VRC.SDKBase.Editor.BuildPipeline.dll
-
           export ASMLITE_BATCH_RESULTS_DIR=/github/workspace/artifacts
+          mkdir -p artifacts
+          UNITY_RUN_DIR="$(mktemp -d artifacts/unity-run.XXXXXXXX)"
 
           # Write the inner script to a temp file to avoid quoting issues
           # and shellcheck false-positives on the docker run string.
@@ -396,22 +495,13 @@ jobs:
           # The Temp/ dir is gitignored but may be checked out from prior runs.
           rm -rf /github/workspace/Tools/ci/unity-project/Temp
 
-          unity-editor \
-            -batchmode \
-            -quit \
-            -nographics \
-            -projectPath Tools/ci/unity-project \
-            -logFile /github/workspace/artifacts/unity-resolve.log || true
-          python3 /github/workspace/Tools/ci/bin/patch-lyuma-av3emulator-ci-package.py \
-            /github/workspace/Tools/ci/unity-project
-          rm -rf /github/workspace/Tools/ci/unity-project/Library/ScriptAssemblies \
-            /github/workspace/Tools/ci/unity-project/Library/Bee
-
           # Run the chained EditMode selections against the shadow project in one Unity process.
           unity-editor \
             -batchmode \
             -nographics \
-            -logFile /github/workspace/artifacts/editmode.log \
+            -overrideTextureCompression forceFastCompressor \
+            -logFile "${UNITY_RUN_DIR}/unity.log" \
+            -asmliteBatchCanonicalResultsPath "${UNITY_RUN_DIR}/results.xml" \
             -projectPath Tools/ci/unity-project \
             -coverageResultsPath /github/workspace/CodeCoverage \
             -executeMethod ASMLite.Tests.Editor.ASMLiteBatchTestRunner.RunFromCommandLine \
@@ -428,6 +518,7 @@ jobs:
             --env UNITY_PASSWORD \
             --env UNITY_SERIAL="${UNITY_SERIAL}" \
             --env ASMLITE_BATCH_RESULTS_DIR \
+            --env UNITY_RUN_DIR="/github/workspace/${UNITY_RUN_DIR}" \
             --volume "${GITHUB_WORKSPACE}:/github/workspace" \
             --volume "${RUNNER_SCRIPT}:/tmp/unity-runner.sh" \
             "${UNITY_IMAGE}" \
@@ -437,8 +528,9 @@ jobs:
 
           python3 Tools/ci/validators/verify-unity-editmode-results.py \
             --unity-exit-code "${UNITY_RUN_EXIT}" \
-            --results artifacts/editmode-results.xml \
-            --log artifacts/editmode.log \
+            --run-dir "${UNITY_RUN_DIR}" \
+            --publish-results artifacts/editmode-results.xml \
+            --publish-log artifacts/editmode.log \
             --forbid-skipped-tests \
             --forbid-inconclusive-tests
           rm -f "${RUNNER_SCRIPT}"
@@ -479,6 +571,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Hydrate and assert stock VRChat SDK 3.10.2
+        run: |
+          python3 Tools/ci/bin/hydrate-vrchat-ci-package.py \
+            --cache "${RUNNER_TEMP}/asmlite-vrchat-package-cache" --remove-known-ci-shims
       - name: Cache Unity Library
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -525,12 +621,8 @@ jobs:
           fi
           echo "::add-mask::${UNITY_SERIAL}"
 
-          python3 Tools/ci/bin/hydrate-vrchat-ci-package.py
-
-          mkdir -p Tools/ci/unity-project/Assets/Editor
-          cp Tools/ci/unity-project/UnityManaged/VRC.SDKBase.Editor.BuildPipeline.dll \
-            Tools/ci/unity-project/Assets/Editor/VRC.SDKBase.Editor.BuildPipeline.dll
-
+          mkdir -p artifacts
+          UNITY_RUN_DIR="$(mktemp -d artifacts/unity-run.XXXXXXXX)"
           RUNNER_SCRIPT="$(mktemp /tmp/unity-playmode-runner.XXXXXX.sh)"
           cat > "${RUNNER_SCRIPT}" <<'RUNNER'
           set -euo pipefail
@@ -568,23 +660,13 @@ jobs:
 
           unity-editor \
             -batchmode \
-            -quit \
             -nographics \
-            -projectPath Tools/ci/unity-project \
-            -logFile /github/workspace/artifacts/playmode-unity-resolve.log || true
-          python3 /github/workspace/Tools/ci/bin/patch-lyuma-av3emulator-ci-package.py \
-            /github/workspace/Tools/ci/unity-project
-          rm -rf /github/workspace/Tools/ci/unity-project/Library/ScriptAssemblies \
-            /github/workspace/Tools/ci/unity-project/Library/Bee
-
-          unity-editor \
-            -batchmode \
-            -nographics \
+            -overrideTextureCompression forceFastCompressor \
             -runTests \
             -testPlatform playmode \
             -testFilter ASMLite.Tests.PlayMode.ASMLiteAv3SaveLoadRuntimeTests \
-            -testResults /github/workspace/artifacts/playmode-save-load-results.xml \
-            -logFile /github/workspace/artifacts/playmode-save-load.log \
+            -testResults "${UNITY_RUN_DIR}/results.xml" \
+            -logFile "${UNITY_RUN_DIR}/unity.log" \
             -projectPath Tools/ci/unity-project
           RUNNER
 
@@ -593,6 +675,7 @@ jobs:
             --workdir /github/workspace \
             --env HOME=/root \
             --env CI="${CI:-false}" \
+            --env UNITY_RUN_DIR="/github/workspace/${UNITY_RUN_DIR}" \
             --env UNITY_EMAIL \
             --env UNITY_PASSWORD \
             --env UNITY_SERIAL="${UNITY_SERIAL}" \
@@ -605,8 +688,9 @@ jobs:
 
           python3 Tools/ci/validators/verify-unity-editmode-results.py \
             --unity-exit-code "${UNITY_RUN_EXIT}" \
-            --results artifacts/playmode-save-load-results.xml \
-            --log artifacts/playmode-save-load.log \
+            --run-dir "${UNITY_RUN_DIR}" \
+            --publish-results artifacts/playmode-save-load-results.xml \
+            --publish-log artifacts/playmode-save-load.log \
             --forbid-skipped-tests \
             --forbid-inconclusive-tests
           rm -f "${RUNNER_SCRIPT}"

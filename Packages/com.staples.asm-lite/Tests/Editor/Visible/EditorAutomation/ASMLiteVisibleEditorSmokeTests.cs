@@ -47,7 +47,6 @@ namespace ASMLite.Tests.Editor
         public void SetUp()
         {
             _ctx = ASMLiteTestFixtures.CreateTestAvatar();
-            ASMLiteTestFixtures.ResetGeneratedExprParams();
             Selection.activeGameObject = null;
             ConfigureExternalOverlayPaths();
 
@@ -368,7 +367,9 @@ namespace ASMLite.Tests.Editor
             Assert.IsNotNull(component,
                 "Visible smoke automation should add the ASM-Lite prefab through the rendered primary action path.");
 
-            yield return WaitForPackageManagedSettingsManagerControl();
+            var liveMenu = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(component, ASMLiteDriftProbe.MenuObjectRefPath);
+            Assert.AreEqual(1, CountSettingsManagerControls(liveMenu),
+                "The installed FullController should reference one avatar-owned Settings Manager root control.");
 
             var afterHierarchy = _window.GetActionHierarchyContract();
             Assert.IsTrue(afterHierarchy.HasPrimaryAction(ASMLite.Editor.ASMLiteWindow.AsmLiteWindowAction.Rebuild),
@@ -395,32 +396,13 @@ namespace ASMLite.Tests.Editor
             _window.ClearVisibleAutomationOverlay();
         }
 
-        private static int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
+        private int CountSettingsManagerControls(VRCExpressionsMenu rootMenu)
         {
             if (rootMenu?.controls == null)
                 return 0;
 
-            return rootMenu.controls.Count(ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl);
-        }
-
-        private static IEnumerator WaitForPackageManagedSettingsManagerControl()
-        {
-            double deadline = EditorApplication.timeSinceStartup + 15d;
-            while (EditorApplication.timeSinceStartup < deadline)
-            {
-                if (CountSettingsManagerControls(LoadGeneratedRootMenu()) == 1)
-                    break;
-
-                yield return null;
-            }
-
-            Assert.AreEqual(1, CountSettingsManagerControls(LoadGeneratedRootMenu()),
-                "Visible smoke automation should generate exactly one package-managed Settings Manager root control after installation.");
-        }
-
-        private static VRCExpressionsMenu LoadGeneratedRootMenu()
-        {
-            return AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(ASMLiteAssetPaths.Menu);
+            return rootMenu.controls.Count(control =>
+                ASMLiteGeneratedOwnershipPolicy.IsGeneratedRootMenuControl(control, _ctx.AvDesc));
         }
 
         private void SetOverlayStep(
@@ -764,12 +746,12 @@ namespace ASMLite.Tests.Editor
 
         private static bool InvokeShouldAnimateVisibleAutomationOverlay(ASMLite.Editor.ASMLiteWindow window)
         {
-            var method = typeof(ASMLite.Editor.ASMLiteWindow).GetMethod(
+            var method = typeof(ASMLiteSmokePresentation).GetMethod(
                 "ShouldAnimateVisibleAutomationOverlay",
                 BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.IsNotNull(method,
-                "Expected private method 'ShouldAnimateVisibleAutomationOverlay' on ASMLiteWindow.");
-            return (bool)method.Invoke(window, null);
+                "Expected presentation method 'ShouldAnimateVisibleAutomationOverlay' on ASMLiteSmokePresentation.");
+            return (bool)method.Invoke(ASMLiteSmokeOverlayHost.GetPresentation(window), null);
         }
 
         private static ChecklistPaletteSnapshot InvokeChecklistItemPalette(
@@ -778,11 +760,11 @@ namespace ASMLite.Tests.Editor
             double now,
             bool presentationMode)
         {
-            var method = typeof(ASMLite.Editor.ASMLiteWindow).GetMethod(
+            var method = typeof(ASMLiteSmokePresentation).GetMethod(
                 "GetVisibleAutomationChecklistItemPalette",
                 BindingFlags.Static | BindingFlags.NonPublic);
             Assert.IsNotNull(method,
-                "Expected private method 'GetVisibleAutomationChecklistItemPalette' on ASMLiteWindow.");
+                "Expected presentation method 'GetVisibleAutomationChecklistItemPalette' on ASMLiteSmokePresentation.");
 
             object[] args =
             {
@@ -894,6 +876,10 @@ namespace ASMLite.Tests.Editor
 
         private static T GetPrivateField<T>(object instance, string fieldName)
         {
+            if (instance is ASMLite.Editor.ASMLiteWindow window
+                && fieldName.StartsWith("_visibleAutomation", StringComparison.Ordinal))
+                instance = ASMLiteSmokeOverlayHost.GetPresentation(window);
+
             var field = instance.GetType().GetField(fieldName, BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.IsNotNull(field, $"Expected private field '{fieldName}' on {instance.GetType().FullName}.");
             return (T)field.GetValue(instance);

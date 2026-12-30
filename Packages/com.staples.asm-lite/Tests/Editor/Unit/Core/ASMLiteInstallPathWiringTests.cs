@@ -77,33 +77,6 @@ namespace ASMLite.Tests.Editor
         private const string SuiteName = nameof(ASMLiteInstallPathWiringTests);
 
         [Test]
-        public void PrefabWiring_UsesTrimmedCustomInstallPrefix_WhenEnabled()
-        {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: true, customInstallPath: "  Avatars/ASM  ");
-
-            Assert.AreEqual("Avatars/ASM", resolvedPrefix,
-                "enabled custom install path must trim and serialize the FullController menu prefix.");
-        }
-
-        [Test]
-        public void PrefabWiring_FallsBackToEmptyPrefix_WhenDisabled()
-        {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: false, customInstallPath: "Avatar/ShouldNotApply");
-
-            Assert.AreEqual(string.Empty, resolvedPrefix,
-                "disabled custom install path must fail closed to empty FullController prefix even when text exists.");
-        }
-
-        [Test]
-        public void PrefabWiring_FallsBackToEmptyPrefix_WhenEnabledPathIsBlank()
-        {
-            var resolvedPrefix = RefreshLiveFullControllerPrefixAndRead(useCustomInstallPath: true, customInstallPath: "   ");
-
-            Assert.AreEqual(string.Empty, resolvedPrefix,
-                "blank enabled custom install path must fail closed to empty FullController prefix.");
-        }
-
-        [Test]
         public void LiveWiring_NullComponent_FailsClosedToEmptyPrefix()
         {
             var go = new GameObject("NullComponent");
@@ -179,15 +152,7 @@ namespace ASMLite.Tests.Editor
                 component.useCustomInstallPath = true;
                 component.customInstallPath = "  Avatars/UploadSync  ";
 
-                var vf = component.gameObject.GetComponent<VF.Model.VRCFury>();
-                if (vf == null)
-                    vf = component.gameObject.AddComponent<VF.Model.VRCFury>();
-
-                vf.content = new VF.Model.Feature.FullController
-                {
-                    menus = new[] { new VF.Model.Feature.MenuEntry() }
-                };
-
+                var vf = ASMLiteTestFixtures.EnsureLiveFullControllerPayload(component);
                 var beforeSo = new SerializedObject(vf);
                 beforeSo.Update();
                 var beforePrefix = beforeSo.FindProperty("content.menus.Array.data[0].prefix");
@@ -248,6 +213,25 @@ namespace ASMLite.Tests.Editor
                     "prefab-instance rebuilds must clear direct FullController menu-prefix overrides after routing through the helper object.");
                 AssertRoutingHelperPaths(ctx.AvDesc, "Settings Manager", "Tools/PrefabRouting/Settings Manager",
                     "prefab-instance rebuild should route install-path changes through the deterministic avatar helper object.");
+
+                var helper = ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing");
+                var routingFeature = ASMLiteTestFixtures.FindLiveVrcFuryComponent(helper.gameObject);
+                component.useCustomRootName = true;
+                component.customRootName = "Preset Archive";
+                component.customInstallPath = "Tools/Moved";
+                var updated = ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component);
+
+                Assert.IsTrue(updated.Success, updated.ToLogString());
+                Assert.AreSame(helper, ctx.AvDesc.transform.Find("ASM-Lite Install Path Routing"));
+                Assert.AreSame(routingFeature, ASMLiteTestFixtures.FindLiveVrcFuryComponent(helper.gameObject));
+                AssertRoutingHelperPaths(ctx.AvDesc, "Preset Archive", "Tools/Moved/Preset Archive",
+                    "A root label change should update the existing helper whose old source is still in the generated menu.");
+
+                component.useCustomInstallPath = false;
+                var cleared = ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component);
+
+                Assert.IsTrue(cleared.Success, cleared.ToLogString());
+                Assert.IsTrue(helper == null, "Root placement should remove only the identified ASM-Lite helper.");
             }
             finally
             {
@@ -264,6 +248,7 @@ namespace ASMLite.Tests.Editor
         {
             var prefabAsset = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
             GameObject prefabInstance = null;
+            GameObject avatarRoot = null;
 
             try
             {
@@ -279,12 +264,12 @@ namespace ASMLite.Tests.Editor
                     component = prefabInstance.AddComponent<ASMLiteComponent>();
                 component.useCustomInstallPath = true;
                 component.customInstallPath = "Tools/BlockedRouting";
-                var liveVf = prefabInstance.GetComponent<VF.Model.VRCFury>();
-                if (liveVf == null)
-                    liveVf = prefabInstance.AddComponent<VF.Model.VRCFury>();
-
+                foreach (var feature in ASMLiteTestFixtures.FindLiveVrcFuryComponents(prefabInstance))
+                    UnityEngine.Object.DestroyImmediate(feature);
+                var liveVf = prefabInstance.AddComponent<VF.Model.VRCFury>();
                 liveVf.content = new VF.Model.Feature.FullController
                 {
+                    controllers = new[] { ASMLiteTestFixtures.CreateFixtureFxEnrollment(component) },
                     menus = new[]
                     {
                         new VF.Model.Feature.MenuEntry
@@ -308,18 +293,151 @@ namespace ASMLite.Tests.Editor
                     "prefab-instance install-path sync must fail closed when a custom install prefix is enabled but MoveMenu routing cannot be created.");
                 Assert.AreEqual(ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed, diagnostic.Code,
                     "routing failure should surface the deterministic build diagnostic for install-prefix sync failure.");
-                var prefixAfterFailedRoutingSync = ASMLiteTestFixtures.ReadSerializedMenuPrefix(liveVf);
-                Assert.IsTrue(
-                    string.Equals(prefixAfterFailedRoutingSync, string.Empty, StringComparison.Ordinal)
-                    || string.Equals(prefixAfterFailedRoutingSync, "Stale/Prefix", StringComparison.Ordinal),
-                    $"routing sync must fail closed when MoveMenu routing cannot be created; stale direct FullController prefix cleanup is best-effort on this failure path, actual '{prefixAfterFailedRoutingSync}'.");
-                Assert.IsNull(prefabInstance.transform.Find("ASM-Lite Install Path Routing"),
-                    "sync should not fabricate a routing helper when no avatar descriptor exists to parent it.");
+                Assert.AreEqual("VRCAvatarDescriptor", diagnostic.ContextPath);
+                Assert.AreEqual("Stale/Prefix", ASMLiteTestFixtures.ReadSerializedMenuPrefix(liveVf),
+                    "An unavailable routing target must fail before clearing the live prefix.");
+
+                const string helperName = "ASM-Lite Install Path Routing";
+                Assert.IsNull(prefabInstance.transform.Find(helperName));
+                avatarRoot = new GameObject("RoutingCollisionAvatar");
+                var avatar = avatarRoot.AddComponent<VRC.SDK3.Avatars.Components.VRCAvatarDescriptor>();
+                prefabInstance.transform.SetParent(avatarRoot.transform, false);
+                var collision = new GameObject(helperName);
+                collision.transform.SetParent(avatarRoot.transform, false);
+
+                void AssertCollisionIsPreserved(string reason, int expectedChildCount)
+                {
+                    foreach (bool useCustomPath in new[] { true, false })
+                    {
+                        component.useCustomInstallPath = useCustomPath;
+                        var result = ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component);
+
+                        Assert.IsFalse(result.Success, $"Expected collision failure with custom path {useCustomPath}.");
+                        Assert.AreEqual(ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed, result.Code);
+                        Assert.AreEqual(helperName, result.ContextPath);
+                        StringAssert.Contains(reason, result.Message);
+                        Assert.AreSame(avatarRoot.transform, collision.transform.parent);
+                        Assert.AreEqual(expectedChildCount, avatarRoot.transform.childCount);
+                        Assert.AreEqual("Stale/Prefix", ASMLiteTestFixtures.ReadSerializedMenuPrefix(liveVf));
+                    }
+                }
+
+                AssertCollisionIsPreserved("not a standalone", 2);
+                Assert.AreEqual(1, collision.GetComponents<Component>().Length,
+                    "Sync must not add a VRCFury component to the same-named object.");
+
+                var vfType = ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.VRCFury");
+                var unrelatedFeature = collision.AddComponent(vfType);
+                var serialized = new SerializedObject(unrelatedFeature);
+                var content = serialized.FindProperty("content");
+                var unrelatedFullController = Activator.CreateInstance(
+                    ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.Feature.FullController"), true);
+                content.managedReferenceValue = unrelatedFullController;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                AssertCollisionIsPreserved("does not contain the expected move", 2);
+                serialized.Update();
+                Assert.AreEqual(unrelatedFullController.GetType(), serialized.FindProperty("content").managedReferenceValue.GetType(),
+                    "Sync must not replace an unrelated VRCFury feature with MoveMenuItem.");
+
+                content = serialized.FindProperty("content");
+                content.managedReferenceValue = Activator.CreateInstance(
+                    ASMLiteFullControllerWiring.FindTypeByFullName("VF.Model.Feature.MoveMenuItem"), true);
+                serialized.FindProperty("content.fromPath").stringValue = "Unrelated";
+                serialized.FindProperty("content.toPath").stringValue = "Tools/Unrelated";
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                AssertCollisionIsPreserved("does not contain the expected move", 2);
+                AssertRoutingHelperPaths(avatar, "Unrelated", "Tools/Unrelated", "Unrelated MoveMenuItem must remain intact.");
+
+                serialized.Update();
+                serialized.FindProperty("content.fromPath").stringValue = "Settings Manager";
+                serialized.FindProperty("content.toPath").stringValue = "Tools/Replacement";
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                AssertCollisionIsPreserved("does not contain the expected move", 2);
+                AssertRoutingHelperPaths(avatar, "Settings Manager", "Tools/Replacement",
+                    "An authored rename is not an ASM-Lite install-path move.");
+
+                serialized.Update();
+                serialized.FindProperty("content.toPath").stringValue = "Tools/Settings Manager";
+                var legacyFeatures = serialized.FindProperty("config.features") ?? serialized.FindProperty("features");
+                Assert.IsNotNull(legacyFeatures);
+                string legacyFeaturesPath = legacyFeatures.propertyPath;
+                legacyFeatures.arraySize = 1;
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+                AssertCollisionIsPreserved("does not contain the expected move", 2);
+                serialized.Update();
+                legacyFeatures = serialized.FindProperty(legacyFeaturesPath);
+                Assert.AreEqual(1, legacyFeatures.arraySize, "Sync must not delete legacy feature data alongside MoveMenuItem.");
+                legacyFeatures.ClearArray();
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+
+                var authoredChild = new GameObject("Authored child");
+                authoredChild.transform.SetParent(collision.transform, false);
+                AssertCollisionIsPreserved("not a standalone", 2);
+                Assert.AreSame(collision.transform, authoredChild.transform.parent);
+                UnityEngine.Object.DestroyImmediate(authoredChild);
+
+                var duplicate = UnityEngine.Object.Instantiate(collision, avatarRoot.transform);
+                duplicate.name = helperName;
+                duplicate.SetActive(false);
+                AssertCollisionIsPreserved("more than one direct child", 3);
+                Assert.AreSame(avatarRoot.transform, duplicate.transform.parent);
+                AssertRoutingHelperPaths(avatar, "Settings Manager", "Tools/Settings Manager",
+                    "Even a matching route must not be changed when another same-named candidate exists.");
             }
             finally
             {
-                if (prefabInstance != null)
+                if (avatarRoot != null)
+                    UnityEngine.Object.DestroyImmediate(avatarRoot);
+                else if (prefabInstance != null)
                     UnityEngine.Object.DestroyImmediate(prefabInstance);
+            }
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void TrySyncInstallPathRouting_PrefabInstance_UnreadablePrefixFailsDespiteSuccessfulRouting(bool keepCustomPath)
+        {
+            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
+            try
+            {
+                UnityEngine.Object.DestroyImmediate(ctx.Comp.gameObject);
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab, ctx.AvDesc.transform);
+                var component = instance.GetComponent<ASMLiteComponent>();
+                Assert.IsTrue(PrefabUtility.IsPartOfPrefabInstance(component));
+                component.useCustomInstallPath = true;
+                component.customInstallPath = "Tools/PrefixFailure";
+                foreach (var behavior in instance.GetComponents<MonoBehaviour>())
+                {
+                    if (behavior != null && behavior.GetType().FullName == "VF.Model.VRCFury")
+                        UnityEngine.Object.DestroyImmediate(behavior);
+                }
+                var vf = ASMLiteTestFixtures.EnsureLiveFullControllerPayload(component);
+                Assert.IsTrue(ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component).Success);
+                AssertRoutingHelperPaths(ctx.AvDesc, "Settings Manager", "Tools/PrefixFailure/Settings Manager", "Setup");
+
+                vf.content = new VF.Model.Feature.BrokenFullController
+                {
+                    controllers = new[] { ASMLiteTestFixtures.CreateFixtureFxEnrollment(component) },
+                    menus = new[] { new VF.Model.Feature.MenuEntryWithoutPrefix() }
+                };
+                component.useCustomInstallPath = keepCustomPath;
+                component.customInstallPath = "Tools/ShouldNotApply";
+                Assert.AreSame(vf, ASMLiteTestFixtures.FindLiveVrcFuryComponent(instance));
+                Assert.IsNull(new SerializedObject(vf).FindProperty(ASMLiteDriftProbe.MenuPrefixPath),
+                    "The live payload must expose no readable prefix.");
+
+                var result = ASMLiteBuilder.TrySyncInstallPathRoutingWithDiagnostics(component);
+
+                Assert.IsFalse(result.Success, "An unreadable direct prefix must block routing changes.");
+                Assert.AreEqual(ASMLiteDiagnosticCodes.Build.InstallPrefixSyncFailed, result.Code);
+                Assert.AreEqual(ASMLiteDriftProbe.MenuPrefixPath, result.ContextPath);
+                AssertRoutingHelperPaths(ctx.AvDesc, "Settings Manager", "Tools/PrefixFailure/Settings Manager",
+                    "Prefix validation must leave the existing helper untouched whether updating or returning to root.");
+            }
+            finally
+            {
+                ASMLiteTestFixtures.TearDownTestAvatar(ctx.AvatarGo);
             }
         }
 
@@ -356,33 +474,6 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        [TestCase("  Tools  ", "Tools")]
-        [TestCase(" Tools/Nested ", "Tools/Nested")]
-        public void SetInstallPathStateForAutomation_NormalizesSimpleAndNestedEffectivePath(string rawPath, string expectedEffectivePath)
-        {
-            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
-            try
-            {
-                window.SelectAvatarForAutomation(ctx.AvDesc);
-
-                window.SetInstallPathStateForAutomation(true, rawPath);
-
-                var snapshot = window.GetPendingCustomizationSnapshotForAutomation();
-                Assert.IsTrue(snapshot.UseCustomInstallPath,
-                    "Setting a custom install path through automation should leave custom install mode enabled.");
-                Assert.AreEqual(expectedEffectivePath, snapshot.EffectiveInstallPath,
-                    "The pending snapshot should report the normalized effective install path, not the raw editor text.");
-                Assert.AreNotEqual(rawPath, snapshot.EffectiveInstallPath,
-                    "EffectiveInstallPath must not leak untrimmed or uncollapsed raw text from the automation seam.");
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(window);
-                ASMLiteTestFixtures.TearDownTestAvatar(ctx?.AvatarGo);
-            }
-        }
-
         [Test]
         public void RebuildForAutomation_UsesNormalizedEffectiveInstallPath_NotRawText()
         {
@@ -404,30 +495,6 @@ namespace ASMLite.Tests.Editor
             finally
             {
                 UnityEngine.Object.DestroyImmediate(window);
-                ASMLiteTestFixtures.TearDownTestAvatar(ctx?.AvatarGo);
-            }
-        }
-
-        private static string RefreshLiveFullControllerPrefixAndRead(bool useCustomInstallPath, string customInstallPath)
-        {
-            var ctx = ASMLiteTestFixtures.CreateTestAvatar();
-            try
-            {
-                Assert.IsNotNull(ctx?.Comp, "Expected fixture creation to produce an ASM-Lite component.");
-
-                ctx.Comp.useCustomInstallPath = useCustomInstallPath;
-                ctx.Comp.customInstallPath = customInstallPath;
-
-                Assert.IsTrue(ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiring(ctx.Comp.gameObject, ctx.Comp, "Install Path Wiring Test"),
-                    "Live FullController wiring refresh should succeed for install-path wiring coverage.");
-
-                var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(ctx.Comp.gameObject);
-                Assert.IsNotNull(vf,
-                    "Live FullController wiring refresh should leave a VF.Model.VRCFury component on the ASM-Lite object.");
-                return ASMLiteTestFixtures.ReadSerializedMenuPrefix(vf);
-            }
-            finally
-            {
                 ASMLiteTestFixtures.TearDownTestAvatar(ctx?.AvatarGo);
             }
         }

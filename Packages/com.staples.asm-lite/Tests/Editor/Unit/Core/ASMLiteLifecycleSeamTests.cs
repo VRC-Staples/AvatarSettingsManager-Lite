@@ -41,6 +41,7 @@ namespace ASMLite.Tests.Editor
                 });
             var originalMenu = _ctx.AvDesc.expressionsMenu;
             var originalFx = (AnimatorController)_ctx.AvDesc.baseAnimationLayers[4].animatorController;
+            _ctx.AvDesc.baseAnimationLayers[2].animatorController = originalFx;
 
             using (var snapshot = ASMLiteDirectDeliveryRollbackSnapshot.Capture(_ctx.AvDesc))
             {
@@ -55,9 +56,8 @@ namespace ASMLite.Tests.Editor
                     },
                 };
                 _ctx.AvDesc.expressionsMenu = null;
-                var layers = _ctx.AvDesc.baseAnimationLayers;
-                layers[4].animatorController = null;
-                _ctx.AvDesc.baseAnimationLayers = layers;
+                _ctx.AvDesc.baseAnimationLayers[2].animatorController = null;
+                _ctx.AvDesc.baseAnimationLayers[4].animatorController = null;
 
                 Assert.IsTrue(snapshot.TryRestore(_ctx.AvDesc, out string failureContext, out string failureRemediation),
                     $"Snapshot restore should succeed for a live avatar. context={failureContext}, remediation={failureRemediation}");
@@ -65,25 +65,43 @@ namespace ASMLite.Tests.Editor
 
             Assert.AreSame(originalMenu, _ctx.AvDesc.expressionsMenu,
                 "Rollback snapshot should restore the descriptor expressions menu reference.");
-            Assert.AreSame(originalFx, _ctx.AvDesc.baseAnimationLayers[4].animatorController,
-                "Rollback snapshot should restore the descriptor FX controller reference.");
+            Assert.AreSame(originalFx, _ctx.AvDesc.baseAnimationLayers[2].animatorController, "Non-FX layer lost its controller.");
+            Assert.AreSame(originalFx, _ctx.AvDesc.baseAnimationLayers[4].animatorController, "FX layer lost its controller.");
             Assert.AreEqual("ASMLite_BeforeSnapshot", _ctx.AvDesc.expressionParameters.parameters[0].name,
                 "Rollback snapshot should restore the serialized parameter asset contents.");
         }
 
-        [Test]
-        public void DirectDeliveryVerification_ReportsMissingRuntimeMarkers()
+        [TestCase("parameters")]
+        [TestCase("menu")]
+        [TestCase("none")]
+        public void DirectDeliveryVerification_NullLayers_RejectsPartialDelivery(string markerSource)
         {
-            bool verified = ASMLiteLifecycleVerification.VerifyDirectDeliveryState(
-                _ctx.AvDesc,
-                ASMLiteInstallationState.Detached,
-                vendorizedDir: string.Empty,
-                out string failureMessage,
-                out string failureContext);
+            _ctx.AvDesc.baseAnimationLayers = null;
+            if (markerSource == "parameters")
+            {
+                ASMLiteTestFixtures.AddExpressionParam(_ctx, ASMLiteBuilder.CtrlParam,
+                    VRCExpressionParameters.ValueType.Int);
+            }
+            else if (markerSource == "menu")
+            {
+                _ctx.MenuAsset.controls.Add(new VRCExpressionsMenu.Control
+                {
+                    name = ASMLiteBuilder.DefaultRootControlName,
+                    type = VRCExpressionsMenu.Control.ControlType.SubMenu,
+                });
+            }
 
-            Assert.IsFalse(verified,
-                "A detached direct-delivery avatar without generated runtime markers should not verify.");
-            StringAssert.Contains("runtime markers", failureMessage);
+            bool expectedMarkers = markerSource == "parameters";
+            Assert.AreEqual(expectedMarkers, ASMLiteInstallationStateService.HasAsmLiteRuntimeMarkers(_ctx.AvDesc));
+            Assert.AreEqual(expectedMarkers ? ASMLiteInstallationState.Detached : ASMLiteInstallationState.NotInstalled,
+                ASMLiteInstallationStateService.Resolve(_ctx.AvDesc, null));
+
+            bool verified = ASMLiteLifecycleVerification.VerifyDirectDeliveryState(
+                _ctx.Comp, _ctx.AvDesc, ASMLiteInstallationState.Detached, string.Empty,
+                out string failureMessage, out string failureContext);
+
+            Assert.IsFalse(verified, "A parameter or menu marker cannot replace the missing FX delivery.");
+            StringAssert.Contains("required direct-delivery content", failureMessage);
             Assert.AreEqual(_ctx.AvatarGo.name, failureContext);
         }
 
@@ -102,6 +120,27 @@ namespace ASMLite.Tests.Editor
             Assert.AreEqual(ASMLiteDiagnosticCodes.Build.ValidationFailed, result.Diagnostic.Code);
             Assert.AreEqual("slotCount", result.ContextPath);
             StringAssert.Contains("slotCount", result.Message);
+        }
+
+        [Test]
+        public void Detach_RefusesToReplaceCustomOverrideController()
+        {
+            var descriptor = _ctx.AvDesc;
+            var overrides = new AnimatorOverrideController(descriptor.baseAnimationLayers[4].animatorController);
+            try
+            {
+                descriptor.baseAnimationLayers[4].isDefault = false;
+                descriptor.baseAnimationLayers[4].animatorController = overrides;
+                var result = ASMLiteLifecycleTransactionService.ExecuteDetachToDirectDelivery(_ctx.Comp, descriptor);
+                Assert.IsFalse(result.Success);
+                Assert.AreEqual(ASMLiteLifecycleTransactionStage.Preflight, result.FailedStage);
+                StringAssert.Contains("editable AnimatorController", result.Message);
+                Assert.AreSame(overrides, descriptor.baseAnimationLayers[4].animatorController);
+            }
+            finally
+            {
+                Object.DestroyImmediate(overrides);
+            }
         }
     }
 }

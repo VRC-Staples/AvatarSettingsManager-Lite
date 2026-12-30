@@ -4,7 +4,10 @@ using UnityEditor.Animations;
 using VRC.SDK3.Avatars.ScriptableObjects;
 using VRC.SDKBase;
 using ASMLite.Editor;
+using System;
+using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 
 namespace ASMLite.Tests.Editor
 {
@@ -89,17 +92,20 @@ namespace ASMLite.Tests.Editor
             AssetDatabase.SaveAssets();
         }
 
-        private static VRCExpressionParameters.Parameter[] LoadGeneratedParams()
+        private VRCExpressionParameters.Parameter[] LoadGeneratedParams()
         {
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
+            var stubAsset = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             Assert.IsNotNull(stubAsset, "Generated VRCExpressionParameters asset must exist after Build().");
             Assert.IsNotNull(stubAsset.parameters, "Generated parameters must not be null after Build().");
             return stubAsset.parameters;
         }
 
-        private static AnimatorController LoadGeneratedController()
+        private AnimatorController LoadGeneratedController()
         {
-            var ctrl = AssetDatabase.LoadAssetAtPath<AnimatorController>(ASMLiteAssetPaths.FXController);
+            var ctrl = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
             Assert.IsNotNull(ctrl, "Generated FX controller must exist after Build().");
             return ctrl;
         }
@@ -216,20 +222,16 @@ namespace ASMLite.Tests.Editor
                 .Select(p => p.name)
                 .ToList();
 
-            CollectionAssert.AreEquivalent(new[] { "ASMLite_Ctrl", "ASMLite_Def_Param" }, nonBackupAsmParams,
-                "Generated expression params must emit the shared control key plus local default keys required by Clear Preset.");
-
-            var defaultParam = generated.FirstOrDefault(p => p.name == "ASMLite_Def_Param");
-            Assert.IsNotNull(defaultParam,
-                "Generated expression params must include ASMLite_Def_Param so Clear Preset can restore the slot backup to avatar defaults at runtime.");
-            Assert.AreEqual(VRCExpressionParameters.ValueType.Int, defaultParam.valueType,
-                "Generated default params must mirror the source avatar param type.");
-            Assert.AreEqual(4f, defaultParam.defaultValue,
-                "Generated default params must mirror the source avatar default value.");
-            Assert.IsFalse(defaultParam.saved,
-                "Generated default params must remain unsaved because they are runtime-only Clear Preset sources, not persisted slot data.");
-            Assert.IsFalse(defaultParam.networkSynced,
-                "Generated default params must remain local-only so Clear Preset still consumes zero synced bits.");
+            CollectionAssert.AreEquivalent(new[] { "ASMLite_Ctrl" }, nonBackupAsmParams,
+                "Literal Clear defaults require no runtime default storage.");
+            Assert.IsTrue(generated.All(p => !p.networkSynced), "Removing local defaults must retain zero synced bits.");
+            foreach (int slot in new[] { 1, 2 })
+            {
+                var backup = generated.Single(p => p.name == $"ASMLite_Bak_S{slot}_Param");
+                Assert.AreEqual(4f, backup.defaultValue);
+                Assert.AreEqual(VRCExpressionParameters.ValueType.Int, backup.valueType);
+                Assert.IsTrue(backup.saved);
+            }
 
             Assert.IsFalse(generated.Any(p => p.name != null && p.name.StartsWith("ASMLite_S", System.StringComparison.Ordinal)),
                 "Legacy SafeBool-style control params (ASMLite_S*) must not be emitted in generated expression params.");
@@ -282,11 +284,13 @@ namespace ASMLite.Tests.Editor
         [Test, Category("Integration")]
         public void LegacyBackupFlags_AreForcedToLocalOnly_WhenPreserved()
         {
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(stubAsset, "Generated VRCExpressionParameters asset must exist for legacy setup.");
-
+            Assert.GreaterOrEqual(ASMLiteBuilder.Build(_ctx.Comp), 0);
+            var stubAsset = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             stubAsset.parameters = new[]
             {
+                stubAsset.parameters.Single(p => p.name == ASMLiteBuilder.CtrlParam),
                 new VRCExpressionParameters.Parameter
                 {
                     name = "ASMLite_Bak_S2_Legacy",
@@ -314,101 +318,18 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test, Category("Integration")]
-        public void MappedLegacyAlias_RemainsLoadCompatible_AndIsMirroredForSaveAndReset()
-        {
-            const string legacySource = "LegacyBrokered_Menu/Hat";
-            const string legacyBackup = "ASMLite_Bak_S1_LegacyBrokered_Menu/Hat";
-
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(stubAsset, "Generated expression parameters asset must exist for legacy alias setup.");
-            stubAsset.parameters = new[]
-            {
-                new VRCExpressionParameters.Parameter
-                {
-                    name = legacyBackup,
-                    valueType = VRCExpressionParameters.ValueType.Bool,
-                    defaultValue = 1f,
-                    saved = true,
-                    networkSynced = true,
-                }
-            };
-            EditorUtility.SetDirty(stubAsset);
-            AssetDatabase.SaveAssets();
-
-            _ctx.Comp.slotCount = 1;
-
-            var vf = _ctx.AvatarGo.AddComponent<VF.Model.VRCFury>();
-            var toggle = new VF.Model.Feature.Toggle
-            {
-                useGlobalParam = false,
-                globalParam = legacySource,
-                menuPath = "Menu/Hat",
-                name = "Hat",
-            };
-            vf.content = toggle;
-
-            var enrollment = ASMLiteToggleNameBroker.EnrollForBuildRequest();
-            Assert.GreaterOrEqual(enrollment.EnrolledCount, 1, "Expected enrollment to emit at least one broker mapping for alias continuity.");
-
-            string deterministicSource = toggle.globalParam;
-            Assert.IsFalse(string.IsNullOrWhiteSpace(deterministicSource), "Enrollment should assign a deterministic global parameter name.");
-            string deterministicBackup = $"ASMLite_Bak_S1_{deterministicSource}";
-
-            ASMLiteTestFixtures.SetExpressionParams(_ctx,
-                new VRCExpressionParameters.Parameter
-                {
-                    name = deterministicSource,
-                    valueType = VRCExpressionParameters.ValueType.Bool,
-                    defaultValue = 0f,
-                    saved = true,
-                    networkSynced = true,
-                });
-
-            ASMLiteBuilder.Build(_ctx.Comp);
-
-            var generatedParams = LoadGeneratedParams();
-            Assert.IsTrue(generatedParams.Any(p => p.name == legacyBackup),
-                "Mapped legacy backup key must remain present after deterministic enrollment.");
-            Assert.IsTrue(generatedParams.Any(p => p.name == deterministicBackup),
-                "Deterministic backup key must be generated alongside mapped legacy alias.");
-
-            var generatedCtrl = LoadGeneratedController();
-            var saveDriver = LoadSlotDriver(generatedCtrl, "ASMLite_Slot1", "SaveSlot1");
-            var loadDriver = LoadSlotDriver(generatedCtrl, "ASMLite_Slot1", "LoadSlot1");
-            var resetDriver = LoadSlotDriver(generatedCtrl, "ASMLite_Slot1", "ResetSlot1");
-
-            Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicSource && p.name == deterministicBackup),
-                "Save driver must keep deterministic backup copy.");
-            Assert.IsTrue(saveDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicSource && p.name == legacyBackup),
-                "Save driver must mirror into mapped legacy backup alias.");
-
-            Assert.IsTrue(loadDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicBackup && p.name == deterministicSource),
-                "Load driver must keep deterministic backup load path.");
-            Assert.IsTrue(loadDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == legacyBackup && p.name == deterministicSource),
-                "Load driver must keep mapped legacy backup load-compatible with deterministic source.");
-
-            string deterministicDefault = $"ASMLite_Def_{deterministicSource}";
-            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicDefault && p.name == deterministicBackup),
-                "Reset driver must keep deterministic backup clear path.");
-            Assert.IsTrue(resetDriver.parameters.Any(p => p.type == VRC_AvatarParameterDriver.ChangeType.Copy && p.source == deterministicDefault && p.name == legacyBackup),
-                "Reset driver must mirror clear path into mapped legacy backup alias.");
-
-            var report = ASMLiteBuilder.GetLatestLegacyAliasContinuityReport();
-            Assert.GreaterOrEqual(report.MappedCount, 1, "Mapped continuity report counter must include legacy alias mapping.");
-            Assert.GreaterOrEqual(report.MirroredCount, 1, "Mirrored continuity report counter must include mapped legacy alias.");
-            Assert.AreEqual(0, report.UnmatchedCount, "Mapped scenario should not increment unmatched counter.");
-        }
-
-        [Test, Category("Integration")]
         public void LegacyAliasDiagnostics_CountUnmatchedAndMalformedWithoutWiringWrongLoadPaths()
         {
             const string deterministicSource = "ASM_VF_Menu_Cape__TestAvatar_ASMLite";
             const string unmatchedLegacy = "ASMLite_Bak_S1_LegacyBrokered_Menu/Cape";
 
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(stubAsset, "Generated expression parameters asset must exist for unmatched alias setup.");
+            Assert.GreaterOrEqual(ASMLiteBuilder.Build(_ctx.Comp), 0);
+            var stubAsset = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             stubAsset.parameters = new[]
             {
+                stubAsset.parameters.Single(p => p.name == ASMLiteBuilder.CtrlParam),
                 new VRCExpressionParameters.Parameter { name = unmatchedLegacy, valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.1f, saved = true, networkSynced = true },
                 new VRCExpressionParameters.Parameter { name = "ASMLite_Bak_S_", valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.2f, saved = true, networkSynced = true },
             };
@@ -442,10 +363,13 @@ namespace ASMLite.Tests.Editor
             const string deterministicSource = "ASM_VF_Menu_Cape__TestAvatar_ASMLite";
             const string unmatchedLegacy = "ASMLite_Bak_S1_LegacyBrokered_Menu/Cape";
 
-            var stubAsset = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(ASMLiteAssetPaths.ExprParams);
-            Assert.IsNotNull(stubAsset, "Generated expression parameters asset must exist for duplicate-preservation validation.");
+            Assert.GreaterOrEqual(ASMLiteBuilder.Build(_ctx.Comp), 0);
+            var stubAsset = ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
             stubAsset.parameters = new[]
             {
+                stubAsset.parameters.Single(p => p.name == ASMLiteBuilder.CtrlParam),
                 new VRCExpressionParameters.Parameter { name = unmatchedLegacy, valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.1f, saved = true, networkSynced = true },
                 new VRCExpressionParameters.Parameter { name = $"ASMLite_Bak_S1_{deterministicSource}", valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.2f, saved = true, networkSynced = true },
             };
@@ -469,43 +393,193 @@ namespace ASMLite.Tests.Editor
                 "Unmatched but well-formed legacy aliases must still survive in the generated expression parameter asset.");
             Assert.AreEqual(0, duplicateNames.Length,
                 "Legacy preservation must not emit duplicate expression-parameter names when current deterministic backups overlap with preserved legacy keys.");
+
+            const string original = "LegacyBrokered_Menu/Hat";
+            const string owned = "ASMLite_Bak_S1_" + original;
+            const string compatible = "ASMLite_Bak_S02_" + original;
+            const string incompatible = "ASMLite_Bak_S+1_" + original;
+            var workingParams = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(
+                ASMLiteAssetPaths.ResolveGeneratedPath(_ctx.Comp, ASMLiteAssetPaths.ExprParams));
+            workingParams.parameters = new[]
+            {
+                workingParams.parameters.Single(p => p.name == ASMLiteBuilder.CtrlParam),
+                new VRCExpressionParameters.Parameter { name = owned, valueType = VRCExpressionParameters.ValueType.Bool },
+                new VRCExpressionParameters.Parameter { name = compatible, valueType = VRCExpressionParameters.ValueType.Bool },
+                new VRCExpressionParameters.Parameter { name = incompatible, valueType = VRCExpressionParameters.ValueType.Float, defaultValue = 0.25f },
+            };
+            EditorUtility.SetDirty(workingParams);
+            AssetDatabase.SaveAssets();
+
+            string assigned = EnrollLegacyToggle(original);
+            _ctx.Comp.slotCount = 2;
+            ASMLiteTestFixtures.SetExpressionParams(_ctx,
+                new VRCExpressionParameters.Parameter { name = original, valueType = VRCExpressionParameters.ValueType.Bool, defaultValue = 1f, saved = true, networkSynced = true },
+                new VRCExpressionParameters.Parameter { name = assigned, valueType = VRCExpressionParameters.ValueType.Bool, defaultValue = 0f, saved = true, networkSynced = true });
+            Assert.AreEqual(2, ASMLiteBuilder.Build(_ctx.Comp));
+
+            var schema = LoadGeneratedParams();
+            var state = schema.ToDictionary(p => p.name, p => p.defaultValue, StringComparer.Ordinal);
+            var mismatchedCell = schema.Single(p => p.name == incompatible);
+            Assert.AreEqual(VRCExpressionParameters.ValueType.Float, mismatchedCell.valueType);
+            Assert.IsTrue(mismatchedCell.saved);
+            Assert.IsFalse(mismatchedCell.networkSynced);
+
+            var controller = LoadGeneratedController();
+            for (int slot = 1; slot <= 2; slot++)
+            {
+                var save = LoadSlotDriver(controller, $"ASMLite_Slot{slot}", $"SaveSlot{slot}");
+                var load = LoadSlotDriver(controller, $"ASMLite_Slot{slot}", $"LoadSlot{slot}");
+                var reset = LoadSlotDriver(controller, $"ASMLite_Slot{slot}", $"ResetSlot{slot}");
+
+                if (slot == 2)
+                {
+                    // An earlier installation may have persisted only the legacy cell.
+                    state[compatible] = 1f;
+                    ApplyDriver(load, state);
+                    Assert.AreEqual(1f, state[assigned], "Load must still read a distinct, type-compatible legacy cell.");
+                    state[compatible] = 0f;
+                }
+
+                state[original] = 0f;
+                state[assigned] = 1f;
+                ApplyDriver(save, state);
+                if (slot == 2)
+                    Assert.AreEqual(1f, state[compatible], "Save must mirror a distinct, type-compatible legacy cell.");
+                state[original] = 1f;
+                state[assigned] = 0f;
+                ApplyDriver(load, state);
+                Assert.AreEqual(0f, state[original], "Save then Load must restore the original parameter's own saved value.");
+                Assert.AreEqual(1f, state[assigned], "Save then Load must restore the assigned parameter's own saved value.");
+
+                ApplyDriver(reset, state);
+                Assert.AreEqual(1f, state[original], "Clear must reset the original live parameter.");
+                Assert.AreEqual(0f, state[assigned], "Clear must reset the assigned live parameter.");
+                if (slot == 2)
+                    Assert.AreEqual(0f, state[compatible], "Clear must reset a distinct, type-compatible legacy cell.");
+                state[original] = 0f;
+                state[assigned] = 1f;
+                ApplyDriver(load, state);
+                Assert.AreEqual(1f, state[original], "Clear then Load must restore the original parameter's own default.");
+                Assert.AreEqual(0f, state[assigned], "Clear then Load must restore the assigned parameter's own default.");
+                Assert.AreEqual(0.25f, state[incompatible], "No driver may overwrite the incompatible legacy cell.");
+            }
+            Assert.IsTrue(ASMLiteBuilder.TryDetachToDirectDelivery(_ctx.Comp, out string detail), detail);
+            var delivered = _ctx.ParamsAsset.parameters.Single(p => p.name == compatible);
+            Assert.IsTrue(delivered.saved && !delivered.networkSynced);
+            var detachedLoad = LoadSlotDriver(_ctx.Ctrl, "ASMLite_Slot2", "LoadSlot2");
+            Assert.IsTrue(detachedLoad.parameters.Any(p => p.name == assigned && p.source == compatible));
+            Assert.IsFalse(detachedLoad.parameters.Any(p => p.name == assigned && p.source == owned));
+        }
+
+        private string EnrollLegacyToggle(string original)
+        {
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            Type FindType(string name) => AppDomain.CurrentDomain.GetAssemblies()
+                .Select(assembly => assembly.GetType(name)).First(type => type != null);
+
+            var furyType = FindType("VF.Model.VRCFury");
+            var toggleType = FindType("VF.Model.Feature.Toggle");
+            var toggle = Activator.CreateInstance(toggleType);
+            toggleType.GetField("useGlobalParam", fields).SetValue(toggle, false);
+            toggleType.GetField("globalParam", fields).SetValue(toggle, original);
+            toggleType.GetField("name", fields).SetValue(toggle, "Hat");
+            toggleType.GetField("saved", fields).SetValue(toggle, true);
+            furyType.GetField("content", fields).SetValue(_ctx.AvatarGo.AddComponent(furyType), toggle);
+            ASMLiteToggleNameBroker.EnrollForBuildRequest();
+            return ASMLiteToggleNameBroker.GetLatestGlobalParamMappings()
+                .Single(mapping => mapping.OriginalGlobalParam == original).AssignedGlobalParam;
+        }
+
+        private static void ApplyDriver(VRC_AvatarParameterDriver driver, Dictionary<string, float> state)
+        {
+            foreach (var operation in driver.parameters)
+            {
+                switch (operation.type)
+                {
+                    case VRC_AvatarParameterDriver.ChangeType.Copy:
+                        state[operation.name] = state[operation.source];
+                        break;
+                    case VRC_AvatarParameterDriver.ChangeType.Set:
+                        state[operation.name] = operation.value;
+                        break;
+                    default:
+                        Assert.Fail($"Unexpected driver operation: {operation.type}");
+                        break;
+                }
+            }
         }
 
         [Test, Category("Integration")]
         public void ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset()
         {
             _ctx.Comp.slotCount = 2;
+            const string plainName = "DropB";
+            const string paddedName = " DropB ";
             AddParam(_ctx, "KeepA", VRCExpressionParameters.ValueType.Int, 3f);
-            AddParam(_ctx, "DropB", VRCExpressionParameters.ValueType.Float, 0.75f);
+            AddParam(_ctx, plainName, VRCExpressionParameters.ValueType.Float, 0.75f);
+            AddParam(_ctx, paddedName, VRCExpressionParameters.ValueType.Float, 0.25f);
 
             _ctx.Comp.useParameterExclusions = false;
-            int baselineBuild = ASMLiteBuilder.Build(_ctx.Comp);
-            Assert.AreEqual(2, baselineBuild, "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: baseline build should discover both params before exclusions are enabled.");
-
-            var baselineGenerated = LoadGeneratedParams();
-            Assert.IsTrue(baselineGenerated.Any(p => p.name == "ASMLite_Bak_S1_DropB"),
-                "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: baseline build must include backup key for DropB before exclusions are enabled.");
-            Assert.IsTrue(baselineGenerated.Any(p => p.name == "ASMLite_Bak_S2_DropB"),
-                "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: baseline build must include backup key for DropB before exclusions are enabled.");
+            Assert.AreEqual(3, ASMLiteBuilder.Build(_ctx.Comp));
+            var baselineNames = LoadGeneratedParams().Select(p => p.name).ToHashSet();
 
             _ctx.Comp.useParameterExclusions = true;
-            _ctx.Comp.excludedParameterNames = new[] { "DropB", "DropB", " GhostMissing " };
+            _ctx.Comp.excludedParameterNames = new[] { paddedName, paddedName, " GhostMissing ", " \t" };
+            Assert.AreEqual(2, ASMLiteBuilder.Build(_ctx.Comp));
+            var names = LoadGeneratedParams().Select(p => p.name).ToHashSet();
 
-            int excludedBuild = ASMLiteBuilder.Build(_ctx.Comp);
-            Assert.AreEqual(1, excludedBuild,
-                "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: exclusion-enabled build should return only non-excluded discovered params.");
+            CollectionAssert.Contains(names, "ASMLite_Ctrl");
+            foreach (int slot in new[] { 1, 2 })
+            {
+                string removed = $"ASMLite_Bak_S{slot}_{paddedName}";
+                CollectionAssert.Contains(baselineNames, removed, "The exact key must have existed before exclusions were enabled.");
+                CollectionAssert.DoesNotContain(names, removed, "An excluded backup must not reappear as preserved legacy storage.");
+                CollectionAssert.Contains(names, $"ASMLite_Bak_S{slot}_{plainName}", "The whitespace-distinct sibling remains selected.");
+                CollectionAssert.Contains(names, $"ASMLite_Bak_S{slot}_KeepA");
+            }
 
-            var generated = LoadGeneratedParams();
-            var names = generated.Select(p => p.name).ToHashSet();
+            AddParam(_ctx, "Go/Float", VRCExpressionParameters.ValueType.Float);
+            AddParam(_ctx, "Go/VRCEmote", VRCExpressionParameters.ValueType.Int);
+            AddParam(_ctx, "Go/Height", VRCExpressionParameters.ValueType.Float);
+            AddParam(_ctx, "VRCEmote", VRCExpressionParameters.ValueType.Int);
+            _ctx.Comp.useParameterExclusions = false;
+            _ctx.Comp.includeGoGoLocoEmoteParameters = true;
+            Assert.AreEqual(7, ASMLiteBuilder.Build(_ctx.Comp));
+            var optedIn = LoadGeneratedParams().Select(p => p.name).ToHashSet();
+            var budget = ASMLiteBuilder.CalculateParameterBudget(_ctx.AvDesc,
+                ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(_ctx.Comp));
 
-            Assert.IsTrue(names.Contains("ASMLite_Ctrl"), "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: control key must remain present in generated expression params.");
-            Assert.IsTrue(names.Contains("ASMLite_Bak_S1_KeepA"), "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: non-excluded backup key should remain generated.");
-            Assert.IsTrue(names.Contains("ASMLite_Bak_S2_KeepA"), "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: non-excluded backup key should remain generated.");
+            _ctx.Comp.includeGoGoLocoEmoteParameters = false;
+            var preview = ASMLiteBuilder.CalculateParameterBudget(_ctx.AvDesc,
+                ASMLiteMigrationContinuityService.CaptureCustomizationSnapshot(_ctx.Comp));
+            Assert.AreEqual(budget.OriginalCount, preview.OriginalCount);
+            Assert.AreEqual(4, budget.Contribution - preview.Contribution);
+            Assert.AreEqual(5, ASMLiteBuilder.Build(_ctx.Comp));
+            var automatic = LoadGeneratedParams().Select(p => p.name).ToHashSet();
+            var fx = LoadGeneratedController();
+            foreach (int slot in new[] { 1, 2 })
+            {
+                var save = LoadSlotDriver(fx, $"ASMLite_Slot{slot}", $"SaveSlot{slot}");
+                CollectionAssert.IsSubsetOf(new[] { "Go/Height", "VRCEmote" }, save.parameters.Select(p => p.source).ToArray());
+                foreach (string key in new[] { "Go/Float", "Go/VRCEmote" })
+                {
+                    string backup = $"ASMLite_Bak_S{slot}_{key}";
+                    CollectionAssert.Contains(optedIn, backup);
+                    CollectionAssert.DoesNotContain(automatic, backup);
+                    foreach (var state in fx.layers.Single(l => l.name == $"ASMLite_Slot{slot}").stateMachine.states)
+                    foreach (var driver in state.state.behaviours.OfType<VRC_AvatarParameterDriver>())
+                        Assert.IsFalse(driver.parameters.Any(p => p.name == key || p.source == key || p.name == backup || p.source == backup),
+                            $"{state.state.name} must not touch {key} or its old backup.");
+                }
+            }
 
-            Assert.IsFalse(names.Contains("ASMLite_Bak_S1_DropB"),
-                "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: excluded backup key must be removed from generated expression params after exclusions are enabled.");
-            Assert.IsFalse(names.Contains("ASMLite_Bak_S2_DropB"),
-                "ExclusionsEnabled_RemovePreviouslyGeneratedExcludedBackupsFromExpressionAsset: excluded backup key must be removed from generated expression params after exclusions are enabled.");
+            _ctx.Comp.includeGoGoLocoEmoteParameters = true;
+            _ctx.Comp.useParameterExclusions = true;
+            _ctx.Comp.excludedParameterNames = new[] { "Go/Float" };
+            Assert.AreEqual(6, ASMLiteBuilder.Build(_ctx.Comp));
+            var manual = LoadGeneratedParams().Select(p => p.name).ToHashSet();
+            CollectionAssert.DoesNotContain(manual, "ASMLite_Bak_S1_Go/Float");
+            CollectionAssert.Contains(manual, "ASMLite_Bak_S1_Go/VRCEmote");
         }
     }
 }

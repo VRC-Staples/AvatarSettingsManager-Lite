@@ -303,34 +303,29 @@ jobs:
             ${{ env.packagePath }}/package.json
           tag_name: ${{ env.version }}
 
-  listing:
-    name: Deploy VPM Listing
+  build_listing:
+    name: Build VPM Listing
     needs: [setup, build]
     if: needs.setup.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: "${{ steps.deployment.outputs.page_url }}"
-    concurrency:
-      group: "pages"
-      cancel-in-progress: true
     env:
       listPublishDirectory: Website
       pathToCi: ci
     steps:
       - name: Checkout Local Repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
 
       - name: Checkout Automation Repository
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: vrchat-community/package-list-action
+          ref: cb31c3b5d17d1070d7741c61de2ca1b219224039
           path: ${{ env.pathToCi }}
-          clean: false
+          persist-credentials: false
 
       - name: Restore Cache
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -357,14 +352,31 @@ jobs:
           VERSION: ${{ needs.setup.outputs.version }}
         run: python3 Tools/ci/build-stable-listing.py Website --expected "$VERSION"
 
-      - name: Setup Pages
-        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
-
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
+          name: github-pages
           path: ${{ env.listPublishDirectory }}
+
+  listing:
+    name: Deploy VPM Listing
+    needs: build_listing
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: "${{ steps.deployment.outputs.page_url }}"
+    concurrency:
+      group: "pages"
+      cancel-in-progress: true
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@cd2ce8fcbc39b97be8ca5fce6e763baed58fa128 # v5.0.0
+        with:
+          artifact_name: github-pages

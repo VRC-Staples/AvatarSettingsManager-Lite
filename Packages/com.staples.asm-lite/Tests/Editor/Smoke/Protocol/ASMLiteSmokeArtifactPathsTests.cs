@@ -69,6 +69,51 @@ namespace ASMLite.Tests.Editor
                 : sessionPaths.SessionRootPath + Path.DirectorySeparatorChar;
             Assert.That(resultSlicePath.StartsWith(rootWithSeparator, StringComparison.Ordinal), Is.True);
             Assert.That(failureSlicePath.StartsWith(rootWithSeparator, StringComparison.Ordinal), Is.True);
+
+            try
+            {
+                var writer = new ASMLiteSmokeArtifactWriter(sessionPaths, path => Path.GetRelativePath(sessionRoot, path));
+                string suiteId = failureDocument.suiteId;
+                const string nunitXml = "<test-run result=\"Failed\" />";
+                string stackTrace = failureDocument.stackTrace;
+                resultDocument.result = "failed";
+                resultDocument.runId = failureDocument.runId;
+                resultDocument.suiteId = suiteId;
+                resultDocument.suiteLabel = failureDocument.suiteLabel;
+                resultDocument.artifactPaths = failureDocument.artifactPaths = writer.GetRunArtifactReferences(1, suiteId, hasFailure: true);
+
+                // A failed evidence write must not expose result.json.
+                failureDocument.stackTrace = string.Empty;
+                var error = Assert.Throws<InvalidOperationException>(() =>
+                    writer.PublishRunArtifacts(1, eventsSlice, nunitXml, resultDocument, failureDocument));
+                Assert.That(error.Message, Does.Contain("stackTrace"));
+                Assert.That(File.Exists(sessionPaths.GetResultPath(1, suiteId)), Is.False);
+                Assert.That(File.Exists(sessionPaths.GetEventsSlicePath(1, suiteId)), Is.True);
+                Assert.That(sessionPaths.GetLastOccupiedRunOrdinal(), Is.EqualTo(1));
+
+                failureDocument.stackTrace = stackTrace;
+                Assert.Throws<IOException>(() => writer.PublishRunArtifacts(1, eventsSlice, nunitXml, resultDocument, failureDocument));
+                Assert.That(File.Exists(sessionPaths.GetResultPath(1, suiteId)), Is.False);
+
+                Directory.CreateDirectory(sessionPaths.GetRunDirectoryPath(2, suiteId));
+                Assert.Throws<IOException>(() => sessionPaths.CreateRunDirectory(2, suiteId));
+                Assert.That(Directory.GetFileSystemEntries(sessionPaths.GetRunDirectoryPath(2, suiteId)), Is.Empty);
+
+                resultDocument.artifactPaths = failureDocument.artifactPaths = writer.GetRunArtifactReferences(3, suiteId, hasFailure: true);
+                writer.PublishRunArtifacts(3, eventsSlice, nunitXml, resultDocument, failureDocument);
+                string resultPath = sessionPaths.GetResultPath(3, suiteId);
+                string completedResult = File.ReadAllText(resultPath);
+                var published = ASMLiteSmokeArtifactPaths.LoadResultFromJson(completedResult);
+                string failurePath = sessionPaths.ResolveSessionRelativePath(published.artifactPaths.failurePath, "failurePath");
+                Assert.That(ASMLiteSmokeArtifactPaths.LoadFailureFromJson(File.ReadAllText(failurePath)).runId, Is.EqualTo(published.runId));
+
+                Assert.Throws<IOException>(() => ASMLiteSmokeAtomicFileIo.WriteNewAtomically(resultPath, "{}"));
+                Assert.That(File.ReadAllText(resultPath), Is.EqualTo(completedResult));
+            }
+            finally
+            {
+                Directory.Delete(sessionRoot, recursive: true);
+            }
         }
     }
 }

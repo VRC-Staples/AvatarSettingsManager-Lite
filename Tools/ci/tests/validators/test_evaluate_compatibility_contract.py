@@ -36,7 +36,9 @@ class CompatibilityEvaluatorTests(unittest.TestCase):
         self.module = load_evaluator_module()
 
     def _create_fixture_repo(self) -> Path:
-        temp_dir = Path(tempfile.mkdtemp(prefix="compat-eval-test-"))
+        folder = tempfile.TemporaryDirectory(prefix="compat-eval-test-")
+        self.addCleanup(folder.cleanup)
+        temp_dir = Path(folder.name)
 
         project_version_path = temp_dir / "Tools/ci/unity-project/ProjectSettings/ProjectVersion.txt"
         project_version_path.parent.mkdir(parents=True, exist_ok=True)
@@ -135,7 +137,7 @@ class CompatibilityEvaluatorTests(unittest.TestCase):
     ):
         output_path = fixture_root / "compat-report.json"
         cmd = [
-            "python3",
+            sys.executable,
             str(EVALUATOR),
             "--mode",
             mode,
@@ -172,7 +174,9 @@ class CompatibilityEvaluatorTests(unittest.TestCase):
 
     def test_contract_sources_resolve_relative_to_contract_file_not_cwd(self):
         fixture = self._create_fixture_repo()
-        foreign_cwd = Path(tempfile.mkdtemp(prefix="compat-eval-cwd-"))
+        folder = tempfile.TemporaryDirectory(prefix="compat-eval-cwd-")
+        self.addCleanup(folder.cleanup)
+        foreign_cwd = Path(folder.name)
         absolute_contract = str((fixture / ".planning/compatibility.contract.json").resolve())
 
         ci_proc, ci_report = self._run_eval(

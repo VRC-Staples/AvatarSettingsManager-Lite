@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import runpy
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,10 +29,13 @@ REFERENCE_SCAN_EXTENSIONS = {
     ".yml",
 }
 REFERENCE_SCAN_IGNORED_DIRS = {
+    ".artifacts",  # Preserved maintenance/recovery copies are not active source.
     ".audits",
     ".git",
+    ".omp",
     ".planning",
     ".venv",
+    "Test Project",
     "__pycache__",
     "artifacts",
     "build",
@@ -65,9 +69,7 @@ MANUAL_OR_REVIEW_GROUP_IDS = {
 
 SMOKE_PROTOCOL_FILES = (
     "ASMLiteSmokeProtocolTests.cs",
-    "ASMLiteSmokeProtocolCompatibilityTests.cs",
     "ASMLiteSmokeCatalogTests.cs",
-    "ASMLiteSmokeRunExecutorTests.cs",
     "ASMLiteSmokeAtomicIoTests.cs",
     "ASMLiteSmokeArtifactPathsTests.cs",
 )
@@ -328,6 +330,86 @@ def assert_default_batch_runs(
             errors.append(f"default CI batch run {group_id}/{run_name} must declare at least one selector")
 
 
+def assert_default_method_coverage(
+    repo_root: Path,
+    groups: dict[str, dict[str, Any]],
+    errors: list[str],
+) -> None:
+    # Reuse source inventory, not the editable ledger or its human classifications.
+    inventory = runpy.run_path(str(Path(__file__).with_name("validate-suite-ledger.py")))["inventory_tests"]
+    excluded_files = {
+        filename
+        for group in groups.values() if group.get("defaultCi") is not True
+        for filename in string_list(group.get("testFiles"))
+    }
+    selector_keys = ("testNames", "groupNames", "categoryNames", "assemblyNames")
+    filters_by_group: dict[str, list[dict[str, list[str]]]] = {}
+    for group_id, group in groups.items():
+        if group.get("defaultCi") is not True:
+            continue
+        run = group.get("batchRun", {})
+        if not isinstance(run, dict):
+            continue
+        nested = run.get("filters")
+        filters = [
+            {key: string_list(item.get(key)) for key in selector_keys}
+            for item in nested if isinstance(item, dict)
+        ] if isinstance(nested, list) else []
+        legacy = {key: string_list(run.get(key)) for key in selector_keys}
+        if any(legacy.values()) or (not filters and run.get("allowEmptySelection")):
+            filters.append(legacy)
+        filters_by_group[group_id] = filters
+
+    snapshot_fixture = "ASMLitePackageGeneratedOutputSnapshotTests"
+    publisher_fixture = "ASMLiteSmokePresentationPublisherTests"
+    windows_lock_method = "Publication_FailedPromotionRetainsPreviousDocumentAndRetriesSameState"
+    namespaces: dict[str, str] = {}
+    for identity in inventory(repo_root):
+        if "/Tests/Editor/" not in identity.file:
+            continue
+        portable_suite = identity.class_name in {snapshot_fixture, publisher_fixture}
+        categories = set(identity.categories)
+        if not portable_suite:
+            # Keep the existing shared-reset obligation focused on headless methods.
+            if identity.class_name != "ASMLiteSharedResetBuildTests" or Path(identity.file).name in excluded_files:
+                continue
+            if not categories.intersection({"Headless", "Integration"}) or categories.intersection(
+                {"Manual", "GraphicsRequired", "VisibleEditorAutomation", "PlayMode"}
+            ):
+                continue
+            if any(attribute.split("(", 1)[0].strip() in {"Explicit", "Ignore"} for attribute in identity.attributes):
+                continue
+        if identity.file not in namespaces:
+            source = (repo_root / identity.file).read_text(encoding="utf-8-sig")
+            match = re.search(r"\bnamespace\s+([\w.]+)", source)
+            namespaces[identity.file] = match.group(1) + "." if match else ""
+        name = namespaces[identity.file] + identity.class_name + "." + identity.method
+        try:
+            # Filters within one run are ORed; matches in separate runs execute twice.
+            selected_groups = [
+                group_id
+                for group_id, filters in filters_by_group.items()
+                if any(
+                    (not item["testNames"] or name in item["testNames"])
+                    and (not item["groupNames"] or any(re.search(pattern, name) for pattern in item["groupNames"]))
+                    and (not item["categoryNames"] or categories.intersection(item["categoryNames"]))
+                    and (not item["assemblyNames"] or "ASMLite.Tests.Editor" in item["assemblyNames"])
+                    for item in filters
+                )
+            ]
+        except re.error as exc:
+            errors.append(f"invalid default CI group selector: {exc}")
+            return
+        location = f"{name} ({identity.file}:{identity.line})"
+        if identity.class_name == publisher_fixture and identity.method == windows_lock_method:
+            if selected_groups:
+                errors.append(f"Windows-only method selected by default CI: {location} in {', '.join(selected_groups)}")
+        elif not selected_groups:
+            errors.append(f"default CI method matches no selector: {location}")
+        elif portable_suite and len(selected_groups) > 1:
+            errors.append(f"default CI method matches multiple runs: {location} in {', '.join(selected_groups)}")
+
+
 def catalog_suite_ids(catalog: dict[str, Any], errors: list[str]) -> tuple[set[str], set[str]]:
     ids: set[str] = set()
     playmode_ids: set[str] = set()
@@ -414,6 +496,7 @@ def main(argv: list[str] | None = None) -> int:
     if groups:
         assert_smoke_membership(groups, errors)
         assert_default_batch_runs(suites, groups, errors)
+        assert_default_method_coverage(repo_root, groups, errors)
         assert_smoke_catalog_parity(repo_root, suites, smoke_catalog, groups, errors)
     assert_no_coded_prefixes_in_smoke_catalog(smoke_catalog, errors)
     assert_removed_editmode_batch_files_absent(repo_root, errors)

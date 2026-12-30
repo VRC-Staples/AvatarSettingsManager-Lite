@@ -16,19 +16,18 @@ namespace ASMLite.Tests.PlayMode
         [UnityTest]
         public IEnumerator ExternalUatAvatar_RestoresSavedSubsetAndPreservesUnsavedMetadata()
         {
+            var selection = ReadRealUatSelection();
+            if (!selection.IsConfigured)
+            {
+                // Report missing operator input before checking emulator availability.
+                Assert.Inconclusive(selection.Diagnostic);
+            }
+
             var runtimeResolution = ASMLiteAv3RuntimeBridge.ResolveRuntimeType();
             if (!runtimeResolution.IsAvailable)
                 Assert.Inconclusive(runtimeResolution.Diagnostic);
 
-            var selection = ReadRealUatSelection();
-            if (!selection.IsConfigured)
-            {
-                Debug.Log(selection.Diagnostic);
-                yield break;
-            }
-
             var setup = BuildAndWireRealUatAvatarFixture(selection);
-            ExpectAv3OscApiUserTypeLoadNoiseIfCi();
             ASMLiteAv3RuntimeBridge.EnsureEmulatorControlObject();
 
             yield return EnterPlayModeIfNeeded();
@@ -46,8 +45,12 @@ namespace ASMLite.Tests.PlayMode
         {
             if (!fuzzCase.IsEnabled)
             {
-                Debug.Log(fuzzCase.Diagnostic);
-                yield break;
+                // The case source uses the same disabled flag for absent opt-in and invalid seeds.
+                const string disabledByDefaultPrefix = "Fuzz replay: Replayable AV3 save/load fuzz/scale coverage is local-only opt-in and disabled by default.";
+                if (fuzzCase.Diagnostic.StartsWith(disabledByDefaultPrefix, StringComparison.Ordinal))
+                    Assert.Inconclusive(fuzzCase.Diagnostic);
+                else
+                    Assert.Fail(fuzzCase.Diagnostic);
             }
 
             var runtimeResolution = ASMLiteAv3RuntimeBridge.ResolveRuntimeType();
@@ -55,7 +58,6 @@ namespace ASMLite.Tests.PlayMode
                 Assert.Inconclusive(runtimeResolution.Diagnostic);
 
             BuildAndWireAvatarFixture();
-            ExpectAv3OscApiUserTypeLoadNoiseIfCi();
             ASMLiteAv3RuntimeBridge.EnsureEmulatorControlObject();
 
             yield return EnterPlayModeIfNeeded();

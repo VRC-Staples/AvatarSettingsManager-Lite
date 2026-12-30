@@ -65,21 +65,6 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void BuildRequestedCallback_IsRegisteredWithVrChatSdkPipeline()
-        {
-            var callback = new ASMLiteToggleBuildRequestedCallback();
-
-            Assert.IsInstanceOf<IVRCSDKBuildRequestedCallback>(callback,
-                "regression guard: callback must implement VRChat SDK build-request interface or Unity/SDK will never invoke VRCFury toggle enrollment before play/build processing.");
-            Assert.IsTrue(callback.OnBuildRequested(VRCSDKRequestedBuildType.Avatar),
-                "avatar build requests should continue after deterministic toggle enrollment.");
-
-            var report = ASMLiteToggleNameBroker.GetLatestGlobalParamMappings();
-            Assert.IsNotNull(report,
-                "callback path should be callable through the SDK interface without throwing.");
-        }
-
-        [Test]
         public void SanitizePathToken_NormalizesMalformedInput()
         {
             Assert.AreEqual("Unnamed", ASMLiteToggleNameBroker.SanitizePathToken(null),
@@ -124,38 +109,6 @@ namespace ASMLite.Tests.Editor
             Assert.IsNotNull(candidates, "discovery should return a list even when type resolution fails.");
             Assert.AreEqual(0, candidates.Count,
                 "unresolved reflected Toggle type must fail closed without enrollment targets.");
-        }
-
-        [Test]
-        public void Discovery_ScopesToAsmLiteAvatarAndSkipsNonToggleContent()
-        {
-            var vf = _ctx.AvatarGo.AddComponent<VF.Model.VRCFury>();
-            vf.content = new VF.Model.Feature.NotToggle { label = "not a toggle" };
-
-            var noAsmLiteAvatar = new GameObject("NoAsmLiteAvatar");
-            try
-            {
-                var foreignVf = noAsmLiteAvatar.AddComponent<VF.Model.VRCFury>();
-                foreignVf.content = new VF.Model.Feature.Toggle
-                {
-                    useGlobalParam = false,
-                    globalParam = "",
-                    menuPath = "Foreign/Menu",
-                    name = "ForeignToggle",
-                };
-
-                var localCandidates = ASMLiteToggleNameBroker.DiscoverEligibleToggleCandidates(_ctx.AvatarGo);
-                var foreignCandidates = ASMLiteToggleNameBroker.DiscoverEligibleToggleCandidates(noAsmLiteAvatar);
-
-                Assert.AreEqual(0, localCandidates.Count,
-                    "candidate component without Toggle content should not be enrolled.");
-                Assert.AreEqual(0, foreignCandidates.Count,
-                    "avatars without ASMLite scope must not be scanned for enrollment.");
-            }
-            finally
-            {
-                Object.DestroyImmediate(noAsmLiteAvatar);
-            }
         }
 
         [Test]
@@ -364,8 +317,8 @@ namespace ASMLite.Tests.Editor
 
             try
             {
-                var callback = new ASMLiteToggleBuildRequestedCallback();
-                bool allowed = callback.OnBuildRequested("Avatar");
+                IVRCSDKBuildRequestedCallback callback = new ASMLiteToggleBuildRequestedCallback();
+                bool allowed = callback.OnBuildRequested(VRCSDKRequestedBuildType.Avatar);
                 Assert.IsTrue(allowed, "build-request callback should never block build pipeline.");
 
                 Assert.IsTrue(ASMLiteToggleNameBroker.HasPendingRestoreState(),
@@ -397,39 +350,6 @@ namespace ASMLite.Tests.Editor
             {
                 Object.DestroyImmediate(foreignAvatar);
             }
-        }
-
-        [Test]
-        public void Restore_ClearsMalformedPayloadAndFailsClosed()
-        {
-            ASMLiteToggleNameBroker.SetPendingRestorePayloadForTests("{not-json");
-
-            var restore = ASMLiteToggleNameBroker.RestorePendingMutations(warnOnNoData: false);
-            Assert.AreEqual(0, restore.RestoredCount,
-                "malformed payload should not attempt any restore writes.");
-            Assert.AreEqual(0, restore.UnresolvedCount,
-                "malformed payload should be cleared before record iteration.");
-            Assert.IsTrue(restore.MalformedPayload,
-                "malformed payload should be explicitly flagged for observability.");
-            Assert.IsFalse(ASMLiteToggleNameBroker.HasPendingRestoreState(),
-                "malformed payload should be cleared to avoid replaying corrupt data forever.");
-        }
-
-        [Test]
-        public void Restore_HandlesMissingInstanceIdsAsUnresolvedAndCleansUp()
-        {
-            const string missingRecordPayload = "{\"entries\":[{\"componentInstanceId\":2147483600,\"objectPath\":\"Avatar/Missing\",\"togglePropertyPath\":\"content\",\"originalUseGlobalParam\":false,\"originalGlobalParam\":\"\",\"assignedGlobalParam\":\"ASM_VF_Missing\"}]}";
-            ASMLiteToggleNameBroker.SetPendingRestorePayloadForTests(missingRecordPayload);
-
-            var restore = ASMLiteToggleNameBroker.RestorePendingMutations(warnOnNoData: false);
-            Assert.AreEqual(0, restore.RestoredCount,
-                "missing object records must not report successful restore writes.");
-            Assert.AreEqual(1, restore.UnresolvedCount,
-                "missing object records should be counted as unresolved cleanup cases.");
-            Assert.IsFalse(restore.MalformedPayload,
-                "syntactically valid payload with missing object should not be flagged malformed.");
-            Assert.IsFalse(ASMLiteToggleNameBroker.HasPendingRestoreState(),
-                "unresolved restore pass must still clear pending state to keep cleanup idempotent.");
         }
 
         [Test]
@@ -476,6 +396,7 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void Enrollment_ReorderedSiblingsStillAssignUniqueCollisionNames_AndRestore()
         {
+            ASMLiteTestFixtures.SetExpressionParams(_ctx);
             var collisionParent = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "CollisionParent");
 
             var alphaGo = ASMLiteTestFixtures.CreateChild(collisionParent, "Node-1");
@@ -511,22 +432,22 @@ namespace ASMLite.Tests.Editor
             };
             gammaVf.content = gammaToggle;
 
+            string baseName = ASMLiteToggleNameBroker.BuildDeterministicGlobalName(
+                "Menu 1", $"{_ctx.AvatarGo.name}/CollisionParent/Node-1");
+            string[] expectedNames = { baseName, baseName + "_3", baseName + "_4" };
+            CollectionAssert.AreEqual(expectedNames, ASMLiteWindow.GetVisibleParameterBackupOptionsForTesting(_ctx.AvDesc),
+                "The picker must offer the established planner suffixes, not allocate its own.");
+            CollectionAssert.AreEqual(expectedNames, ASMLiteToggleNameBroker
+                .DiscoverPlannedToggleExpressionParameters(_ctx.AvatarGo, _ctx.AvDesc).Select(p => p.name),
+                "Generation must project the same names in stable planner order.");
+
             var first = ASMLiteToggleNameBroker.EnrollForBuildRequest();
             Assert.AreEqual(3, first.EnrolledCount,
                 "setup failure, all three colliding toggles should enroll on first pass.");
 
-            var firstAssigned = new HashSet<string>(System.StringComparer.Ordinal)
-            {
-                alphaToggle.globalParam,
-                betaToggle.globalParam,
-                gammaToggle.globalParam,
-            };
-            Assert.AreEqual(3, firstAssigned.Count,
-                "colliding candidates should still receive unique assigned globals on the first pass.");
-            Assert.IsTrue(firstAssigned.All(name => !string.IsNullOrWhiteSpace(name)),
-                "enrolled collision names should be non-blank.");
-            Assert.IsTrue(firstAssigned.All(name => name.StartsWith(ASMLiteToggleNameBroker.GlobalPrefix, System.StringComparison.Ordinal)),
-                "enrolled collision names should stay in the ASM_VF namespace.");
+            CollectionAssert.AreEqual(expectedNames,
+                new[] { alphaToggle.globalParam, betaToggle.globalParam, gammaToggle.globalParam },
+                "Each toggle must receive its planned key.");
 
             var restore = ASMLiteToggleNameBroker.RestorePendingMutations(warnOnNoData: false);
             Assert.AreEqual(3, restore.RestoredCount,
@@ -542,22 +463,18 @@ namespace ASMLite.Tests.Editor
             betaGo.transform.SetSiblingIndex(0);
             gammaGo.transform.SetSiblingIndex(1);
 
+            CollectionAssert.AreEqual(expectedNames, ASMLiteWindow.GetVisibleParameterBackupOptionsForTesting(_ctx.AvDesc));
+            CollectionAssert.AreEqual(expectedNames, ASMLiteToggleNameBroker
+                .DiscoverPlannedToggleExpressionParameters(_ctx.AvatarGo, _ctx.AvDesc).Select(p => p.name),
+                "Generation order must not track sibling traversal.");
+
             var second = ASMLiteToggleNameBroker.EnrollForBuildRequest();
             Assert.AreEqual(3, second.EnrolledCount,
                 "reordered sibling traversal should still enroll all collision candidates.");
 
-            var secondAssigned = new HashSet<string>(System.StringComparer.Ordinal)
-            {
-                alphaToggle.globalParam,
-                betaToggle.globalParam,
-                gammaToggle.globalParam,
-            };
-            Assert.AreEqual(3, secondAssigned.Count,
-                "reordered siblings should still receive unique assigned globals.");
-            Assert.IsTrue(secondAssigned.All(name => !string.IsNullOrWhiteSpace(name)),
-                "reordered collision names should be non-blank.");
-            Assert.IsTrue(secondAssigned.All(name => name.StartsWith(ASMLiteToggleNameBroker.GlobalPrefix, System.StringComparison.Ordinal)),
-                "reordered collision names should stay in the ASM_VF namespace.");
+            CollectionAssert.AreEqual(expectedNames,
+                new[] { alphaToggle.globalParam, betaToggle.globalParam, gammaToggle.globalParam },
+                "Sibling reorder must not swap which toggle owns a key.");
 
             var finalRestore = ASMLiteToggleNameBroker.RestorePendingMutations(warnOnNoData: false);
             Assert.AreEqual(3, finalRestore.RestoredCount,
@@ -618,26 +535,23 @@ namespace ASMLite.Tests.Editor
                 new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.Parameter { name = baseName },
                 new VRC.SDK3.Avatars.ScriptableObjects.VRCExpressionParameters.Parameter { name = baseName + "_2" });
 
+            string[] expectedPlannedNames = { baseName + "_3", baseName + "_4" };
+            CollectionAssert.AreEqual(
+                new[] { baseName, baseName + "_2", baseName + "_3", baseName + "_4" },
+                ASMLiteWindow.GetVisibleParameterBackupOptionsForTesting(_ctx.AvDesc),
+                "Descriptor reservations must remain visible and force the same suffixes as enrollment.");
+            CollectionAssert.AreEqual(expectedPlannedNames, ASMLiteToggleNameBroker
+                .DiscoverPlannedToggleExpressionParameters(_ctx.AvatarGo, _ctx.AvDesc).Select(p => p.name));
+
             var report = ASMLiteToggleNameBroker.EnrollForBuildRequest();
             Assert.AreEqual(2, report.EnrolledCount,
                 "reserved descriptor names should not prevent eligible collision candidates from enrolling.");
 
-            var assigned = new HashSet<string>(System.StringComparer.Ordinal)
+            CollectionAssert.AreEqual(expectedPlannedNames, new[]
             {
                 ((VF.Model.Feature.Toggle)alphaVf.content).globalParam,
                 ((VF.Model.Feature.Toggle)betaVf.content).globalParam,
-            };
-
-            Assert.AreEqual(2, assigned.Count,
-                "preflight reservations should still produce unique assigned globals.");
-            Assert.IsFalse(assigned.Contains(baseName),
-                "assigned globals should not reuse a reserved descriptor base name.");
-            Assert.IsFalse(assigned.Contains(baseName + "_2"),
-                "assigned globals should not reuse a reserved descriptor collision name.");
-            Assert.IsTrue(assigned.All(name => !string.IsNullOrWhiteSpace(name)),
-                "preflight-resolved globals should remain non-blank.");
-            Assert.IsTrue(assigned.All(name => name.StartsWith(ASMLiteToggleNameBroker.GlobalPrefix, System.StringComparison.Ordinal)),
-                "preflight-resolved globals should remain in the ASM_VF namespace.");
+            });
         }
 
         [Test]

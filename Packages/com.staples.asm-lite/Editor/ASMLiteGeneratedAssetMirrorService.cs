@@ -15,7 +15,6 @@ namespace ASMLite.Editor
         StageVendorizedMirror = 1,
         RetargetAvatarToVendorized = 2,
         RestoreAvatarToPackageManaged = 3,
-        RestoreAvatarToVendorized = 4,
         BackupVendorizedFolderForDelete = 5,
         FinalizeVendorizedMirror = 6,
         FinalizeVendorizedFolderDelete = 7,
@@ -32,11 +31,15 @@ namespace ASMLite.Editor
         Rollback = 4,
     }
 
+    [Flags]
     internal enum ASMLiteGeneratedAssetMirrorTestFailurePoint
     {
         None = 0,
         AfterStagedCopy = 1,
         DuringVendorizedFolderDelete = 2,
+        BeforeFinalize = 4,
+        DuringMirrorRollback = 8,
+        DuringStagedCopy = 16,
     }
 
     internal sealed class ASMLiteGeneratedAssetMirrorResult
@@ -54,7 +57,8 @@ namespace ASMLite.Editor
             int assetCount,
             string message,
             string contextPath,
-            string remediation)
+            string remediation,
+            VRCAvatarDescriptor owner = null)
         {
             Success = success;
             Operation = operation;
@@ -69,6 +73,7 @@ namespace ASMLite.Editor
             Message = message ?? string.Empty;
             ContextPath = contextPath ?? string.Empty;
             Remediation = remediation ?? string.Empty;
+            Owner = owner;
         }
 
         internal bool Success { get; }
@@ -84,6 +89,7 @@ namespace ASMLite.Editor
         internal string Message { get; }
         internal string ContextPath { get; }
         internal string Remediation { get; }
+        internal VRCAvatarDescriptor Owner { get; }
 
         internal static ASMLiteGeneratedAssetMirrorResult Pass(
             ASMLiteGeneratedAssetMirrorOperation operation,
@@ -92,7 +98,8 @@ namespace ASMLite.Editor
             string stagingPath,
             string backupPath,
             int assetCount,
-            string message)
+            string message,
+            VRCAvatarDescriptor owner = null)
         {
             return new ASMLiteGeneratedAssetMirrorResult(
                 success: true,
@@ -107,7 +114,8 @@ namespace ASMLite.Editor
                 assetCount: assetCount,
                 message: message,
                 contextPath: string.Empty,
-                remediation: string.Empty);
+                remediation: string.Empty,
+                owner: owner);
         }
 
         internal static ASMLiteGeneratedAssetMirrorResult Fail(
@@ -146,6 +154,8 @@ namespace ASMLite.Editor
                 return Message;
 
             string log = Message;
+            if (!string.IsNullOrWhiteSpace(BackupPath))
+                log += $" Recovery backup: '{BackupPath}'.";
             if (!string.IsNullOrWhiteSpace(ContextPath))
                 log += $" Context: '{ContextPath}'.";
             if (!string.IsNullOrWhiteSpace(Remediation))
@@ -157,6 +167,7 @@ namespace ASMLite.Editor
     internal static class ASMLiteGeneratedAssetMirrorService
     {
         private static ASMLiteGeneratedAssetMirrorTestFailurePoint s_testFailurePoint;
+        private static readonly HashSet<GameObject> s_unsavedOwners = new HashSet<GameObject>();
 
         internal static IDisposable PushFailurePointForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint failurePoint)
         {
@@ -165,9 +176,119 @@ namespace ASMLite.Editor
             return new ScopedFailurePoint(() => s_testFailurePoint = previous);
         }
 
-        internal static ASMLiteGeneratedAssetMirrorResult StageVendorizedMirror(VRCAvatarDescriptor avatar)
+        internal static string ResolveAvatarWorkingDirectory(VRCAvatarDescriptor avatar)
         {
-            string sourcePrefix = NormalizeAssetPath(ASMLiteAssetPaths.GeneratedDir);
+            return ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot + "/"
+                + BuildVendorizeAvatarFolderKey(avatar) + "/WorkingAssets";
+        }
+
+        // 1.1.0 copied every generated menu but left the edges pointing at package assets.
+        // This is evidence for a reversible upgrade only, never authority to delete the old tree.
+        private const string LegacyBackupPrefix = "GeneratedAssets__legacy__";
+
+        // sourceDir is ResolveGeneratedDirectory's choice of an owned working graph or the package seed.
+        internal static string ResolvePriorParameters(ASMLiteComponent component, string sourceDir)
+        {
+            if (component == null) return null;
+
+            bool fromSeed = sourceDir == ASMLiteAssetPaths.GeneratedDir;
+            if (component.useVendorizedGeneratedAssets
+                && ASMLiteFullControllerWiring.TryCaptureLiveFullControllerReferenceSnapshot(
+                    component, "Backup continuity", out var references).Success)
+            {
+                var source = ResolveRebuildSource(component, references);
+                if (source.HasValue)
+                {
+                    string folder = component.vendorizedGeneratedAssetsPath;
+                    var root = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(source.Value.MenuAssetPath);
+                    // A verified 1.1 delivery may contain backups absent from a newer working graph.
+                    if (MatchesLegacyMenu(Path.GetFileName(ASMLiteAssetPaths.Menu), root)
+                        ? IsOwnedVendorizedPayload(folder, legacyLayout: true)
+                        : fromSeed && IsOwnedVendorizedPayload(folder))
+                        return source.Value.ParametersAssetPath;
+                }
+            }
+
+            return fromSeed ? null : ASMLiteAssetPaths.InGeneratedDirectory(sourceDir, ASMLiteAssetPaths.ExprParams);
+        }
+
+        // 1.1.0 rewrote the shipped prefab. Replacing it can orphan the scene's overrides
+        // under the previous FullController RID. Recover only a complete, consistent set;
+        // the actual live snapshot remains the rollback baseline.
+        internal static ASMLiteFullControllerReferenceSnapshot? ResolveRebuildSource(
+            ASMLiteComponent component, ASMLiteFullControllerReferenceSnapshot live)
+        {
+            string folder = component.vendorizedGeneratedAssetsPath;
+            if (!component.useVendorizedGeneratedAssets || string.IsNullOrEmpty(folder)
+                || live.ControllersArraySize != 1 || live.MenusArraySize != 1 || live.ParametersArraySize != 1)
+                return null;
+
+            var avatar = component.GetComponentInParent<VRCAvatarDescriptor>(true);
+            if (avatar == null || folder != ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot + "/"
+                + BuildVendorizeAvatarFolderKey(avatar) + "/GeneratedAssets")
+                return null;
+
+            string fx = ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.FXController);
+            string menu = ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.Menu);
+            string parameters = ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.ExprParams);
+            if (live.ControllerAssetPath == fx && live.MenuAssetPath == menu && live.ParametersAssetPath == parameters)
+                return live;
+            if (live.ControllerAssetPath != ASMLiteAssetPaths.FXController || live.MenuAssetPath != ASMLiteAssetPaths.Menu
+                || live.ParametersAssetPath != ASMLiteAssetPaths.ExprParams
+                || PrefabUtility.GetPrefabAssetPathOfNearestInstanceRoot(component) != ASMLiteAssetPaths.Prefab)
+                return null;
+
+            var original = PrefabUtility.GetCorrespondingObjectFromSource(component);
+            if (original == null) return null;
+            var controller = original.GetComponents<MonoBehaviour>().FirstOrDefault(m => m != null && m.GetType().FullName == "VF.Model.VRCFury");
+            var overrides = PrefabUtility.GetPropertyModifications(component.gameObject);
+            if (controller == null || overrides == null) return null;
+
+            string prefix = null;
+            var required = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                [ASMLiteDriftProbe.ControllerObjectRefPath] = fx, [ASMLiteDriftProbe.ControllerMirrorPath] = fx,
+                [ASMLiteDriftProbe.MenuObjectRefPath] = menu, [ASMLiteDriftProbe.MenuMirrorPath] = menu,
+                [ASMLiteDriftProbe.ParametersObjectRefPath] = parameters, [ASMLiteDriftProbe.ParametersMirrorPath] = parameters
+            };
+            foreach (var change in overrides)
+            {
+                if (change.target != controller || !change.propertyPath.StartsWith("managedReferences[", StringComparison.Ordinal)
+                    || !change.propertyPath.EndsWith(".objRef", StringComparison.Ordinal)) continue;
+                int end = change.propertyPath.IndexOf(']');
+                if (end < 0) return null;
+                string group = change.propertyPath.Substring(0, end + 1);
+                if (prefix != null && prefix != group) return null;
+                prefix = group;
+                string key = "content" + change.propertyPath.Substring(end + 1);
+                if (!required.TryGetValue(key, out string expected) || AssetDatabase.GetAssetPath(change.objectReference) != expected)
+                    return null;
+                required.Remove(key);
+            }
+            if (required.Count != 0) return null;
+            return new ASMLiteFullControllerReferenceSnapshot(fx, menu, parameters, fx, menu, parameters, 1, 1, 1);
+        }
+
+        private static bool IsLegacyDelivery(VRCAvatarDescriptor avatar, string folder,
+            ASMLiteFullControllerReferenceSnapshot references)
+        {
+            return folder == ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot + "/"
+                    + BuildVendorizeAvatarFolderKey(avatar) + "/GeneratedAssets"
+                && references.ControllersArraySize == 1 && references.MenusArraySize == 1 && references.ParametersArraySize == 1
+                && references.ControllerAssetPath == ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.FXController)
+                && references.MenuAssetPath == ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.Menu)
+                && references.ParametersAssetPath == ASMLiteAssetPaths.InGeneratedDirectory(folder, ASMLiteAssetPaths.ExprParams)
+                && IsOwnedVendorizedPayload(folder, legacyLayout: true);
+        }
+
+        internal static ASMLiteGeneratedAssetMirrorResult StageVendorizedMirror(
+            VRCAvatarDescriptor avatar,
+            string sourceDir = null,
+            Action<string> populate = null,
+            bool workingAssets = false,
+            ASMLiteFullControllerReferenceSnapshot? rebuildSource = null)
+        {
+            string sourcePrefix = NormalizeAssetPath(sourceDir ?? ASMLiteAssetPaths.GeneratedDir);
             if (avatar == null)
             {
                 return ASMLiteGeneratedAssetMirrorResult.Fail(
@@ -184,13 +305,25 @@ namespace ASMLite.Editor
             }
 
             string avatarFolder = EnsureVendorizeAvatarFolder(avatar);
-            string targetDir = NormalizeAssetPath(avatarFolder + "/GeneratedAssets");
+            string targetDir = NormalizeAssetPath(avatarFolder + (workingAssets ? "/WorkingAssets" : "/GeneratedAssets"));
+            bool upgradingLegacy = !workingAssets && rebuildSource.HasValue
+                && IsLegacyDelivery(avatar, targetDir, rebuildSource.Value);
+            if (AssetDatabase.IsValidFolder(targetDir) && !upgradingLegacy
+                && !(workingAssets ? IsOwnedWorkingFolder(avatar, targetDir) : ValidateVendorizedFolderForDelete(avatar, targetDir).Success))
+                return ASMLiteGeneratedAssetMirrorResult.Fail(
+                    ASMLiteGeneratedAssetMirrorOperation.StageVendorizedMirror, ASMLiteGeneratedAssetMirrorStage.Preflight,
+                    sourcePrefix, targetDir, string.Empty, string.Empty, 0,
+                    "[ASM-Lite] Refusing to replace a generated folder without matching avatar and payload ownership.",
+                    targetDir, "Preserve unrelated assets and restore the avatar's own generated payload before rebuilding.");
             string stagingDir = CreateUniqueFolder(avatarFolder, "GeneratedAssets__stage__");
             string backupDir = string.Empty;
             int copiedAssetCount = 0;
+            bool promotionAttempted = false;
 
             try
             {
+                if (ShouldFailForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.DuringStagedCopy))
+                    throw new IOException("Injected exception during staged copy.");
                 copiedAssetCount = CopyGeneratedAssetsToFolder(sourcePrefix, stagingDir);
                 if (copiedAssetCount <= 0)
                 {
@@ -207,6 +340,32 @@ namespace ASMLite.Editor
                         contextPath: sourcePrefix,
                         remediation: "Rebuild ASM-Lite generated assets before vendorizing.");
                 }
+
+                // CopyAsset gives each mirrored menu a new GUID, but its submenu
+                // references still point at the package menus until retargeted.
+                var stagedRootMenu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(
+                    stagingDir + "/" + Path.GetFileName(ASMLiteAssetPaths.Menu));
+                if (stagedRootMenu == null)
+                    throw new InvalidOperationException("Staged ASM-Lite root menu did not load.");
+                var stagedMenus = new HashSet<VRCExpressionsMenu>();
+                // Unused slot menus are copied too; keep their references inside the mirror.
+                foreach (string guid in AssetDatabase.FindAssets("t:VRCExpressionsMenu", new[] { stagingDir }))
+                {
+                    string menuPath = AssetDatabase.GUIDToAssetPath(guid);
+                    if (ASMLiteGeneratedOwnershipPolicy.IsGeneratedMenuAssetPath(menuPath))
+                        RetargetMenuGeneratedSubmenus(AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(menuPath), sourcePrefix, stagingDir, stagedMenus, staging: true);
+                }
+                foreach (var menu in stagedMenus)
+                {
+                    if (populate == null && menu.controls.Any(control => control != null
+                            && control.type == VRCExpressionsMenu.Control.ControlType.SubMenu
+                            && control.subMenu == null))
+                        throw new InvalidOperationException("Staged ASM-Lite menu tree contains a missing or external submenu.");
+                    AssetDatabase.SaveAssetIfDirty(menu);
+                }
+
+                populate?.Invoke(stagingDir);
+                AssetDatabase.SaveAssets();
 
                 if (!VerifyGeneratedAssetFolder(stagingDir))
                 {
@@ -242,7 +401,7 @@ namespace ASMLite.Editor
 
                 if (AssetDatabase.IsValidFolder(targetDir))
                 {
-                    backupDir = CreateUniqueFolderName(avatarFolder, "GeneratedAssets__backup__");
+                    backupDir = CreateUniqueFolderName(avatarFolder, upgradingLegacy ? LegacyBackupPrefix : "GeneratedAssets__backup__");
                     string moveTargetError = AssetDatabase.MoveAsset(targetDir, backupDir);
                     AssetDatabase.Refresh();
                     if (!string.IsNullOrEmpty(moveTargetError))
@@ -262,6 +421,7 @@ namespace ASMLite.Editor
                     }
                 }
 
+                promotionAttempted = true;
                 string promoteError = AssetDatabase.MoveAsset(stagingDir, targetDir);
                 AssetDatabase.Refresh();
                 if (!string.IsNullOrEmpty(promoteError) || !VerifyGeneratedAssetFolder(targetDir))
@@ -296,11 +456,14 @@ namespace ASMLite.Editor
                     stagingPath: string.Empty,
                     backupPath: backupDir,
                     assetCount: copiedAssetCount,
-                    message: $"[ASM-Lite] Staged {copiedAssetCount} generated assets into '{targetDir}' for attached vendorization.");
+                    message: $"[ASM-Lite] Staged {copiedAssetCount} generated assets into '{targetDir}' for attached vendorization.",
+                    owner: avatar);
             }
             catch (Exception ex)
             {
-                bool rollbackSucceeded = RestoreFolderFromBackup(targetDir, backupDir);
+                // A copy failure has not replaced the old target and has no backup to restore.
+                bool rollbackAttempted = promotionAttempted || !string.IsNullOrEmpty(backupDir);
+                bool rollbackSucceeded = !rollbackAttempted || RestoreFolderFromBackup(targetDir, backupDir);
                 DeleteAssetIfExists(stagingDir);
                 return ASMLiteGeneratedAssetMirrorResult.Fail(
                     operation: ASMLiteGeneratedAssetMirrorOperation.StageVendorizedMirror,
@@ -313,7 +476,7 @@ namespace ASMLite.Editor
                     message: "[ASM-Lite] Vendorized mirror staging threw an exception.",
                     contextPath: ex.GetType().Name,
                     remediation: ex.Message,
-                    rollbackAttempted: !string.IsNullOrEmpty(backupDir),
+                    rollbackAttempted: rollbackAttempted,
                     rollbackSucceeded: rollbackSucceeded);
             }
         }
@@ -335,7 +498,22 @@ namespace ASMLite.Editor
                     remediation: "Pass the successful mirror-stage result into rollback.");
             }
 
-            bool rollbackSucceeded = RestoreFolderFromBackup(mirrorResult.TargetPath, mirrorResult.BackupPath);
+            bool rollbackSucceeded;
+            try
+            {
+                rollbackSucceeded = !ShouldFailForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.DuringMirrorRollback)
+                    && RestoreFolderFromBackup(mirrorResult.TargetPath, mirrorResult.BackupPath);
+            }
+            catch (Exception ex)
+            {
+                return ASMLiteGeneratedAssetMirrorResult.Fail(
+                    ASMLiteGeneratedAssetMirrorOperation.RollbackVendorizedMirror,
+                    ASMLiteGeneratedAssetMirrorStage.Rollback,
+                    mirrorResult.SourcePath, mirrorResult.TargetPath, mirrorResult.StagingPath,
+                    mirrorResult.BackupPath, mirrorResult.AssetCount,
+                    "[ASM-Lite] Vendorized mirror rollback failed: " + ex.Message,
+                    mirrorResult.TargetPath, "Restore the retained recovery backup manually.", true, false);
+            }
             return rollbackSucceeded
                 ? ASMLiteGeneratedAssetMirrorResult.Pass(
                     operation: ASMLiteGeneratedAssetMirrorOperation.RollbackVendorizedMirror,
@@ -360,8 +538,21 @@ namespace ASMLite.Editor
                     rollbackSucceeded: false);
         }
 
-        internal static ASMLiteGeneratedAssetMirrorResult FinalizeVendorizedMirror(ASMLiteGeneratedAssetMirrorResult mirrorResult)
+        internal static void ThrowBeforeFinalizeForTesting(string targetPath)
         {
+            if (ShouldFailForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint.BeforeFinalize)
+                && targetPath?.EndsWith("/GeneratedAssets", StringComparison.Ordinal) == true)
+                throw new InvalidOperationException("Injected failure before mirror finalization.");
+        }
+
+        internal static ASMLiteGeneratedAssetMirrorResult FinalizeVendorizedMirror(ASMLiteGeneratedAssetMirrorResult mirrorResult) =>
+            FinalizeVendorizedMirror(mirrorResult?.Owner, mirrorResult);
+
+        private static ASMLiteGeneratedAssetMirrorResult FinalizeVendorizedMirror(
+            VRCAvatarDescriptor avatar, ASMLiteGeneratedAssetMirrorResult mirrorResult)
+        {
+            ThrowBeforeFinalizeForTesting(mirrorResult?.TargetPath);
+
             if (mirrorResult == null || string.IsNullOrWhiteSpace(mirrorResult.BackupPath))
             {
                 return ASMLiteGeneratedAssetMirrorResult.Pass(
@@ -374,8 +565,91 @@ namespace ASMLite.Editor
                     message: "[ASM-Lite] Vendorized mirror finalization had no backup folder to clean up.");
             }
 
+            var inspection = ASMLiteLifecycleVerification.InspectGeneratedAssetBackups(avatar, forDeletion: true, mirrorResult)[0];
+            var retained = CheckBackupBeforeDeletion(mirrorResult, ASMLiteGeneratedAssetMirrorOperation.FinalizeVendorizedMirror, inspection);
+            if (retained != null)
+            {
+                LogRetainedBackup(retained);
+                return retained;
+            }
+
             bool deleted = AssetDatabase.DeleteAsset(mirrorResult.BackupPath);
             AssetDatabase.Refresh();
+            return CompleteVendorizedMirrorFinalization(mirrorResult, deleted);
+        }
+
+        internal static (ASMLiteGeneratedAssetMirrorResult First, ASMLiteGeneratedAssetMirrorResult Second) FinalizeVendorizedMirrors(
+            VRCAvatarDescriptor avatar, ASMLiteGeneratedAssetMirrorResult first, ASMLiteGeneratedAssetMirrorResult second)
+        {
+            const ASMLiteGeneratedAssetMirrorOperation operation = ASMLiteGeneratedAssetMirrorOperation.FinalizeVendorizedMirror;
+            if (string.IsNullOrWhiteSpace(first?.BackupPath) || string.IsNullOrWhiteSpace(second?.BackupPath))
+                return (FinalizeSingle(first), FinalizeSingle(second));
+
+            var inspections = ASMLiteLifecycleVerification.InspectGeneratedAssetBackups(avatar, forDeletion: true, first, second);
+            var firstRetained = Prepare(first, inspections[0]);
+            var secondRetained = Prepare(second, inspections[1]);
+
+            // A refusal or exception for one backup must not suppress independent cleanup.
+            ASMLiteGeneratedAssetMirrorResult FinalizeSingle(ASMLiteGeneratedAssetMirrorResult graph)
+            {
+                try { return FinalizeVendorizedMirror(avatar, graph); }
+                catch (Exception ex) { return Failure(graph, ex); }
+            }
+
+            ASMLiteGeneratedAssetMirrorResult Prepare(ASMLiteGeneratedAssetMirrorResult graph,
+                ASMLiteGeneratedAssetBackupRetirement.Inspection inspection)
+            {
+                try
+                {
+                    ThrowBeforeFinalizeForTesting(graph.TargetPath);
+                    return CheckBackupBeforeDeletion(graph, operation, inspection);
+                }
+                catch (Exception ex) { return Failure(graph, ex); }
+            }
+
+            ASMLiteGeneratedAssetMirrorResult Failure(ASMLiteGeneratedAssetMirrorResult graph, Exception ex) =>
+                ASMLiteGeneratedAssetMirrorResult.Fail(operation, ASMLiteGeneratedAssetMirrorStage.Execute,
+                    graph?.SourcePath, graph?.TargetPath, graph?.StagingPath, graph?.BackupPath, graph?.AssetCount ?? 0,
+                    ex.Message, graph?.BackupPath, "Review the retained backup before retrying cleanup.");
+            bool firstDeleted = false;
+            bool secondDeleted = false;
+            if (firstRetained == null && secondRetained == null)
+            {
+                // Only independent backups reach a single delete call. A partial failure
+                // cannot strand a surviving backup with a broken edge to the other.
+                var failed = new List<string>();
+                AssetDatabase.DeleteAssets(new[] { first.BackupPath, second.BackupPath }, failed);
+                firstDeleted = !failed.Contains(first.BackupPath);
+                secondDeleted = !failed.Contains(second.BackupPath);
+            }
+            else if (firstRetained == null)
+            {
+                firstDeleted = AssetDatabase.DeleteAsset(first.BackupPath);
+            }
+            else if (secondRetained == null)
+            {
+                secondDeleted = AssetDatabase.DeleteAsset(second.BackupPath);
+            }
+
+            if (firstRetained == null || secondRetained == null)
+                AssetDatabase.Refresh();
+            var firstResult = firstRetained ?? CompleteVendorizedMirrorFinalization(first, firstDeleted);
+            var secondResult = secondRetained ?? CompleteVendorizedMirrorFinalization(second, secondDeleted);
+            LogRetainedBackup(firstRetained);
+            LogRetainedBackup(secondRetained);
+
+            // A deleted consumer may have been the only blocker for its sibling. Retry
+            // with a fresh scan after deletion and refresh; never reuse a safety decision.
+            if (secondDeleted && inspections[0].SiblingConsumer == 1)
+                firstResult = FinalizeVendorizedMirror(avatar, first);
+            if (firstDeleted && inspections[1].SiblingConsumer == 0)
+                secondResult = FinalizeVendorizedMirror(avatar, second);
+            return (firstResult, secondResult);
+        }
+
+        private static ASMLiteGeneratedAssetMirrorResult CompleteVendorizedMirrorFinalization(
+            ASMLiteGeneratedAssetMirrorResult mirrorResult, bool deleted)
+        {
             if (!deleted)
             {
                 return ASMLiteGeneratedAssetMirrorResult.Fail(
@@ -405,12 +679,16 @@ namespace ASMLite.Editor
 
         internal static ASMLiteGeneratedAssetMirrorResult RetargetAvatarGeneratedAssetsToVendorized(VRCAvatarDescriptor avatar, string vendorizedDir)
         {
-            return RetargetAvatarGeneratedAssets(
+            var packageRetarget = RetargetAvatarGeneratedAssets(
                 avatar,
                 NormalizeAssetPath(ASMLiteAssetPaths.GeneratedDir),
                 NormalizeAssetPath(vendorizedDir),
                 ASMLiteGeneratedAssetMirrorOperation.RetargetAvatarToVendorized,
                 "[ASM-Lite] Failed to retarget avatar generated-asset references to the vendorized mirror folder.");
+            if (!packageRetarget.Success || avatar == null) return packageRetarget;
+            return RetargetAvatarGeneratedAssets(avatar, ResolveAvatarWorkingDirectory(avatar), NormalizeAssetPath(vendorizedDir),
+                ASMLiteGeneratedAssetMirrorOperation.RetargetAvatarToVendorized,
+                "[ASM-Lite] Failed to retarget the avatar-owned working references to the selected generated graph.");
         }
 
         internal static ASMLiteGeneratedAssetMirrorResult RestoreAvatarGeneratedAssetsToPackageManaged(VRCAvatarDescriptor avatar, string vendorizedDir)
@@ -423,19 +701,138 @@ namespace ASMLite.Editor
                 "[ASM-Lite] Failed to restore avatar generated-asset references back to package-managed assets.");
         }
 
-        internal static ASMLiteGeneratedAssetMirrorResult RestoreAvatarGeneratedAssetsToVendorized(VRCAvatarDescriptor avatar, string vendorizedDir)
-        {
-            return RetargetAvatarGeneratedAssets(
-                avatar,
-                NormalizeAssetPath(ASMLiteAssetPaths.GeneratedDir),
-                NormalizeAssetPath(vendorizedDir),
-                ASMLiteGeneratedAssetMirrorOperation.RestoreAvatarToVendorized,
-                "[ASM-Lite] Failed to restore avatar generated-asset references back to vendorized assets during rollback.");
-        }
-
-        internal static ASMLiteGeneratedAssetMirrorResult BackupVendorizedFolderForDelete(string vendorizedDir)
+        internal static ASMLiteGeneratedAssetMirrorResult ValidateVendorizedFolderForDelete(
+            VRCAvatarDescriptor avatar, string vendorizedDir, string payloadDir = null)
         {
             string normalizedDir = NormalizeAssetPath(vendorizedDir);
+            string expectedDir = ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot + "/"
+                + BuildVendorizeAvatarFolderKey(avatar) + "/GeneratedAssets";
+            string payloadPath = payloadDir ?? normalizedDir;
+            bool owned = avatar != null
+                && ASMLiteGeneratedOwnershipPolicy.ClassifyAssetPath(normalizedDir) == ASMLiteGeneratedReferenceKind.Vendorized
+                && string.Equals(normalizedDir, expectedDir, StringComparison.Ordinal)
+                && (payloadDir == null || (Path.GetDirectoryName(payloadPath) == Path.GetDirectoryName(normalizedDir)
+                    && System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(payloadPath), @"^GeneratedAssets__delete__[0-9a-f]{8}$")))
+                && ((!Directory.Exists(ResolveProjectPhysicalAssetPath(payloadPath)) && !File.Exists(ResolveProjectPhysicalAssetPath(payloadPath)))
+                    || IsOwnedVendorizedPayload(payloadPath));
+            return owned
+                ? ASMLiteGeneratedAssetMirrorResult.Pass(
+                    ASMLiteGeneratedAssetMirrorOperation.BackupVendorizedFolderForDelete,
+                    normalizedDir, normalizedDir, string.Empty, string.Empty, 0,
+                    "[ASM-Lite] Vendorized folder ownership verified.")
+                : ASMLiteGeneratedAssetMirrorResult.Fail(
+                    ASMLiteGeneratedAssetMirrorOperation.BackupVendorizedFolderForDelete,
+                    ASMLiteGeneratedAssetMirrorStage.Preflight,
+                    normalizedDir, normalizedDir, string.Empty, string.Empty, 0,
+                    "[ASM-Lite] Refusing to delete a folder without matching avatar and generated-payload ownership.",
+                    normalizedDir, "Restore the avatar's own generated-assets path. Preserve unrelated assets outside its generated payload.");
+        }
+
+        internal static bool IsOwnedWorkingFolder(VRCAvatarDescriptor avatar, string folder)
+        {
+            return avatar != null && string.Equals(NormalizeAssetPath(folder), ResolveAvatarWorkingDirectory(avatar), StringComparison.Ordinal)
+                && AssetDatabase.IsValidFolder(folder) && IsOwnedVendorizedPayload(folder);
+        }
+
+        private static bool IsOwnedVendorizedPayload(string folder, bool legacyLayout = false)
+        {
+            if (!VerifyGeneratedAssetFolder(folder))
+                return false;
+            var parameters = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(folder + "/" + Path.GetFileName(ASMLiteAssetPaths.ExprParams));
+            var controller = AssetDatabase.LoadAssetAtPath<UnityEditor.Animations.AnimatorController>(folder + "/" + Path.GetFileName(ASMLiteAssetPaths.FXController));
+            if (parameters?.parameters == null || !parameters.parameters.All(ASMLiteGeneratedOwnershipPolicy.IsGeneratedExpressionParameter)
+                || !parameters.parameters.Any(p => p.name == ASMLiteBuilder.CtrlParam && p.valueType == VRCExpressionParameters.ValueType.Int && !p.networkSynced)
+                || controller == null || !controller.layers.Any(ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer)
+                || !controller.layers.All(ASMLiteGeneratedOwnershipPolicy.IsGeneratedFxLayer)
+                || !controller.parameters.Any(p => p.name == ASMLiteBuilder.CtrlParam && p.type == AnimatorControllerParameterType.Int))
+                return false;
+
+            string fullPath = ResolveProjectPhysicalAssetPath(folder);
+            string avatarFolder = Path.GetDirectoryName(fullPath);
+            string vendorRoot = Path.GetDirectoryName(avatarFolder);
+            if ((File.GetAttributes(fullPath) & FileAttributes.ReparsePoint) != 0
+                || (File.GetAttributes(avatarFolder) & FileAttributes.ReparsePoint) != 0
+                || (File.GetAttributes(vendorRoot) & FileAttributes.ReparsePoint) != 0
+                || Directory.GetDirectories(fullPath).Length != 0)
+                return false;
+            int menuCount = 0;
+            foreach (string file in Directory.GetFiles(fullPath))
+            {
+                string name = Path.GetFileName(file);
+                bool meta = name.EndsWith(".meta", StringComparison.Ordinal);
+                if (meta)
+                {
+                    name = name.Substring(0, name.Length - ".meta".Length);
+                    if (!File.Exists(Path.Combine(fullPath, name))) return false;
+                }
+                bool ownedName = name == Path.GetFileName(ASMLiteAssetPaths.FXController)
+                    || name == Path.GetFileName(ASMLiteAssetPaths.ExprParams)
+                    || name == Path.GetFileName(ASMLiteAssetPaths.Menu)
+                    || name == ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName
+                    || System.Text.RegularExpressions.Regex.IsMatch(name, @"^ASMLite_Slot[1-8]_(Menu|ConfirmMenu|ResetConfirmMenu)\.asset$");
+                if (!ownedName || (File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0)
+                    return false;
+                if (!meta && ASMLiteGeneratedOwnershipPolicy.IsGeneratedMenuAssetPath(name))
+                {
+                    var menu = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(folder + "/" + name);
+                    if (legacyLayout)
+                    {
+                        if (!MatchesLegacyMenu(name, menu)) return false;
+                        menuCount++;
+                        continue;
+                    }
+                    if (menu?.controls == null || !menu.controls.All(control => control != null
+                        && ((control.type == VRCExpressionsMenu.Control.ControlType.SubMenu && control.subMenu != null
+                            && ASMLiteGeneratedOwnershipPolicy.PathStartsWith(AssetDatabase.GetAssetPath(control.subMenu), folder))
+                            || (control.type == VRCExpressionsMenu.Control.ControlType.Button && control.parameter?.name == ASMLiteBuilder.CtrlParam))))
+                        return false;
+                }
+            }
+            return !legacyLayout || menuCount == 2 + 8 * 3;
+        }
+
+        private static bool MatchesLegacyMenu(string file, VRCExpressionsMenu menu)
+        {
+            if (menu?.controls == null) return false;
+            var controls = menu.controls;
+            bool Links(int i, string target)
+            {
+                var control = controls[i];
+                return control != null && control.type == VRCExpressionsMenu.Control.ControlType.SubMenu
+                    && control.subMenu != null && AssetDatabase.GetAssetPath(control.subMenu) == ASMLiteAssetPaths.GeneratedDir + "/" + target;
+            }
+            bool Button(int i, int value)
+            {
+                var control = controls[i];
+                return control != null && control.type == VRCExpressionsMenu.Control.ControlType.Button
+                    && control.parameter?.name == ASMLiteBuilder.CtrlParam && control.value == value && control.subMenu == null;
+            }
+
+            if (file == Path.GetFileName(ASMLiteAssetPaths.Menu))
+                return controls.Count == 1 && Links(0, ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName);
+            if (file == ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName)
+            {
+                if (controls.Count < 1 || controls.Count > 8) return false;
+                for (int i = 0; i < controls.Count; i++)
+                    if (!Links(i, $"ASMLite_Slot{i + 1}_Menu.asset")) return false;
+                return true;
+            }
+
+            // The file allowlist above has already restricted this to a single slot digit.
+            int slot = file["ASMLite_Slot".Length] - '0';
+            string prefix = $"ASMLite_Slot{slot}_";
+            if (file == prefix + "Menu.asset")
+                return controls.Count == 3 && Links(0, prefix + "ConfirmMenu.asset")
+                    && Button(1, slot * 3 - 1) && Links(2, prefix + "ResetConfirmMenu.asset");
+            return controls.Count == 1 && Button(0, file == prefix + "ConfirmMenu.asset" ? slot * 3 - 2 : slot * 3);
+        }
+
+        internal static ASMLiteGeneratedAssetMirrorResult BackupVendorizedFolderForDelete(VRCAvatarDescriptor avatar, string vendorizedDir)
+        {
+            string normalizedDir = NormalizeAssetPath(vendorizedDir);
+            var ownership = ValidateVendorizedFolderForDelete(avatar, normalizedDir);
+            if (!ownership.Success)
+                return ownership;
             if (string.IsNullOrWhiteSpace(normalizedDir) || !AssetDatabase.IsValidFolder(normalizedDir))
             {
                 return ASMLiteGeneratedAssetMirrorResult.Pass(
@@ -543,9 +940,16 @@ namespace ASMLite.Editor
                     rollbackSucceeded: false);
         }
 
-        internal static ASMLiteGeneratedAssetMirrorResult FinalizeVendorizedFolderDelete(ASMLiteGeneratedAssetMirrorResult deleteBackupResult)
+        internal static ASMLiteGeneratedAssetMirrorResult FinalizeVendorizedFolderDelete(VRCAvatarDescriptor avatar, ASMLiteGeneratedAssetMirrorResult deleteBackupResult)
         {
-            if (deleteBackupResult == null || string.IsNullOrWhiteSpace(deleteBackupResult.BackupPath))
+            if (deleteBackupResult == null || !deleteBackupResult.Success
+                || deleteBackupResult.Operation != ASMLiteGeneratedAssetMirrorOperation.BackupVendorizedFolderForDelete)
+                return ValidateVendorizedFolderForDelete(avatar, string.Empty);
+            var ownership = ValidateVendorizedFolderForDelete(avatar, deleteBackupResult.TargetPath,
+                string.IsNullOrWhiteSpace(deleteBackupResult.BackupPath) ? null : deleteBackupResult.BackupPath);
+            if (!ownership.Success)
+                return ownership;
+            if (string.IsNullOrWhiteSpace(deleteBackupResult.BackupPath))
             {
                 return ASMLiteGeneratedAssetMirrorResult.Pass(
                     operation: ASMLiteGeneratedAssetMirrorOperation.FinalizeVendorizedFolderDelete,
@@ -555,6 +959,14 @@ namespace ASMLite.Editor
                     backupPath: deleteBackupResult?.BackupPath,
                     assetCount: deleteBackupResult?.AssetCount ?? 0,
                     message: "[ASM-Lite] Vendorized-folder delete finalization had no rollback backup to remove.");
+            }
+
+            var inspection = ASMLiteLifecycleVerification.InspectGeneratedAssetBackups(avatar, forDeletion: true, deleteBackupResult)[0];
+            var retained = CheckBackupBeforeDeletion(deleteBackupResult, ASMLiteGeneratedAssetMirrorOperation.FinalizeVendorizedFolderDelete, inspection);
+            if (retained != null)
+            {
+                LogRetainedBackup(retained);
+                return retained;
             }
 
             bool deleted = AssetDatabase.DeleteAsset(deleteBackupResult.BackupPath);
@@ -586,7 +998,49 @@ namespace ASMLite.Editor
                 message: $"[ASM-Lite] Deleted rollback backup folder '{deleteBackupResult.BackupPath}' after attached return completed.");
         }
 
-        private static ASMLiteGeneratedAssetMirrorResult RetargetAvatarGeneratedAssets(
+        private static ASMLiteGeneratedAssetMirrorResult CheckBackupBeforeDeletion(
+            ASMLiteGeneratedAssetMirrorResult graph,
+            ASMLiteGeneratedAssetMirrorOperation operation,
+            ASMLiteGeneratedAssetBackupRetirement.Inspection inspection)
+        {
+            if (inspection.FailureMessage != null)
+                return ASMLiteGeneratedAssetMirrorResult.Fail(operation, ASMLiteGeneratedAssetMirrorStage.Verify,
+                    graph.SourcePath, graph.TargetPath, graph.StagingPath, graph.BackupPath, graph.AssetCount,
+                    inspection.FailureMessage, inspection.FailureContext, "Remove or retarget the reference before deleting the backup.");
+
+            string retainedMessage;
+            if (IsLegacyBackup(graph.BackupPath))
+            {
+                retainedMessage = $"[ASM-Lite] Rebuilt legacy menu links. Preserved the original assets at '{graph.BackupPath}'.";
+            }
+            else if (inspection.SavedOwnerAsset != null)
+            {
+                // Don't save scenes/prefabs implicitly or break their saved references
+                // if the user discards the live changes.
+                retainedMessage = $"[ASM-Lite] Retained backup '{graph.BackupPath}' because the saved asset '{inspection.SavedOwnerAsset}' still references it.";
+            }
+            else
+            {
+                return null;
+            }
+            return ASMLiteGeneratedAssetMirrorResult.Pass(operation, graph.SourcePath, graph.TargetPath,
+                graph.StagingPath, graph.BackupPath, graph.AssetCount, retainedMessage);
+        }
+
+        private static bool IsLegacyBackup(string path) =>
+            Path.GetFileName(path).StartsWith(LegacyBackupPrefix, StringComparison.Ordinal);
+
+        private static void LogRetainedBackup(ASMLiteGeneratedAssetMirrorResult retained)
+        {
+            if (retained?.Success != true)
+                return;
+            if (IsLegacyBackup(retained.BackupPath))
+                Debug.Log(retained.Message);
+            else
+                Debug.LogWarning(retained.Message);
+        }
+
+        internal static ASMLiteGeneratedAssetMirrorResult RetargetAvatarGeneratedAssets(
             VRCAvatarDescriptor avatar,
             string sourcePrefix,
             string destinationPrefix,
@@ -622,6 +1076,10 @@ namespace ASMLite.Editor
                     contextPath: "destinationPrefix",
                     remediation: "Pass a valid generated-assets destination path before retargeting avatar references.");
             }
+
+            if (string.Equals(NormalizeAssetPath(sourcePrefix), NormalizeAssetPath(destinationPrefix), StringComparison.Ordinal))
+                return ASMLiteGeneratedAssetMirrorResult.Pass(operation, sourcePrefix, destinationPrefix,
+                    string.Empty, string.Empty, 0, "[ASM-Lite] Generated graph references already select the destination.");
 
             if (avatar.expressionParameters != null)
             {
@@ -804,6 +1262,9 @@ namespace ASMLite.Editor
 
         private static bool RestoreFolderFromBackup(string targetDir, string backupDir)
         {
+            if (!string.IsNullOrWhiteSpace(backupDir) && !AssetDatabase.IsValidFolder(backupDir))
+                return false;
+
             if (!string.IsNullOrWhiteSpace(targetDir) && AssetDatabase.IsValidFolder(targetDir))
                 AssetDatabase.DeleteAsset(targetDir);
 
@@ -825,9 +1286,16 @@ namespace ASMLite.Editor
             return string.IsNullOrEmpty(moveError) && AssetDatabase.IsValidFolder(targetDir);
         }
 
-        private static void RetargetMenuGeneratedSubmenus(VRCExpressionsMenu menu, string sourcePrefix, string destinationPrefix, HashSet<VRCExpressionsMenu> visited)
+        private static void RetargetMenuGeneratedSubmenus(VRCExpressionsMenu menu, string sourcePrefix,
+            string destinationPrefix, HashSet<VRCExpressionsMenu> visited, bool staging = false)
         {
-            if (menu == null || visited == null || !visited.Add(menu) || menu.controls == null)
+            if (menu == null || !visited.Add(menu))
+                return;
+
+            // Live avatar menus can contain generated links. A staging pass must never edit those menus.
+            if (staging && !ASMLiteGeneratedOwnershipPolicy.PathStartsWith(AssetDatabase.GetAssetPath(menu), destinationPrefix))
+                throw new InvalidOperationException("Staged ASM-Lite menu tree contains a missing or external submenu.");
+            if (menu.controls == null)
                 return;
 
             for (int i = 0; i < menu.controls.Count; i++)
@@ -849,7 +1317,7 @@ namespace ASMLite.Editor
                     }
                 }
 
-                RetargetMenuGeneratedSubmenus(control.subMenu, sourcePrefix, destinationPrefix, visited);
+                RetargetMenuGeneratedSubmenus(control.subMenu, sourcePrefix, destinationPrefix, visited, staging);
             }
         }
 
@@ -862,11 +1330,34 @@ namespace ASMLite.Editor
 
         private static string BuildVendorizeAvatarFolderKey(VRCAvatarDescriptor avatar)
         {
-            string avatarName = SanitizePathFragment(avatar != null ? avatar.gameObject.name : "Avatar");
+            if (avatar == null) return "Avatar__avatar";
             string avatarKey = ResolveVendorizeAvatarFolderSuffix(avatar);
-            return string.IsNullOrEmpty(avatarKey)
-                ? avatarName
-                : $"{avatarName}__{avatarKey}";
+            string root = ASMLiteGeneratedOwnershipPolicy.VendorizedGeneratedAssetsRoot;
+            string physicalRoot = ResolveProjectPhysicalAssetPath(root);
+            if (Directory.Exists(physicalRoot))
+            {
+                if ((File.GetAttributes(physicalRoot) & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Generated owner root must not be a reparse point.");
+                // Display prefixes from older installs are decorative. The suffix must still
+                // match this object, and callers separately verify the generated payload.
+                // ponytail: scan immediate owners; add an index only if lookup becomes measurable.
+                s_unsavedOwners.RemoveWhere(owner => owner == null);
+                string instanceKey = avatar != null && s_unsavedOwners.Contains(avatar.gameObject)
+                    ? unchecked((uint)avatar.gameObject.GetInstanceID()).ToString("x8") : avatarKey;
+                var matches = Directory.GetDirectories(physicalRoot)
+                    .Where(path => Path.GetFileName(path).EndsWith("__" + avatarKey, StringComparison.Ordinal)
+                        || Path.GetFileName(path).EndsWith("__" + instanceKey, StringComparison.Ordinal))
+                    .ToArray();
+                if (matches.Length > 1)
+                    throw new IOException("Multiple generated folders claim the same avatar identity; preserve them and resolve ownership before rebuilding.");
+                if (matches.Length == 1)
+                {
+                    if ((File.GetAttributes(matches[0]) & FileAttributes.ReparsePoint) != 0)
+                        throw new IOException("Generated owner folder must not be a reparse point.");
+                    return Path.GetFileName(matches[0]);
+                }
+            }
+            return "Avatar__" + avatarKey;
         }
 
         private static string ResolveVendorizeAvatarFolderSuffix(VRCAvatarDescriptor avatar)
@@ -881,6 +1372,7 @@ namespace ASMLite.Editor
                 return ShortHashPathFragment(stableKeyMaterial);
             }
 
+            s_unsavedOwners.Add(avatarObject);
             return unchecked((uint)avatarObject.GetInstanceID()).ToString("x8");
         }
 
@@ -903,11 +1395,11 @@ namespace ASMLite.Editor
 
             try
             {
-                string globalObjectId = GlobalObjectId.GetGlobalObjectIdSlow(avatarObject).ToString();
-                if (string.IsNullOrWhiteSpace(globalObjectId))
+                var id = GlobalObjectId.GetGlobalObjectIdSlow(avatarObject);
+                if (id.targetObjectId == 0 || GlobalObjectId.GlobalObjectIdentifierToObjectSlow(id) != avatarObject)
                     return false;
 
-                stableKeyMaterial = globalObjectId;
+                stableKeyMaterial = id.ToString();
                 return true;
             }
             catch
@@ -1023,13 +1515,10 @@ namespace ASMLite.Editor
             if (!AssetDatabase.IsValidFolder(normalizedPath))
                 return;
 
-            var childAssetPaths = AssetDatabase.FindAssets(string.Empty, new[] { normalizedPath })
-                .Select(AssetDatabase.GUIDToAssetPath)
-                .Select(NormalizeAssetPath)
-                .Where(path => !string.IsNullOrEmpty(path))
-                .Where(path => !string.Equals(path, normalizedPath, StringComparison.Ordinal))
-                .ToArray();
-            if (childAssetPaths.Length == 0)
+            // AssetDatabase omits unimported files, hidden entries and orphan metadata.
+            string physicalPath = ResolveProjectPhysicalAssetPath(normalizedPath);
+            if ((File.GetAttributes(physicalPath) & FileAttributes.ReparsePoint) == 0
+                && !Directory.EnumerateFileSystemEntries(physicalPath).Any())
                 AssetDatabase.DeleteAsset(normalizedPath);
         }
 
@@ -1038,26 +1527,10 @@ namespace ASMLite.Editor
             return ASMLiteGeneratedOwnershipPolicy.NormalizeAssetPath(path);
         }
 
-        private static string SanitizePathFragment(string value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-                return "Avatar";
-
-            var invalid = Path.GetInvalidFileNameChars();
-            var sb = new System.Text.StringBuilder(value.Length);
-            for (int i = 0; i < value.Length; i++)
-            {
-                char c = value[i];
-                sb.Append(Array.IndexOf(invalid, c) >= 0 ? '_' : c);
-            }
-
-            string cleaned = sb.ToString().Trim();
-            return string.IsNullOrWhiteSpace(cleaned) ? "Avatar" : cleaned;
-        }
 
         private static bool ShouldFailForTesting(ASMLiteGeneratedAssetMirrorTestFailurePoint failurePoint)
         {
-            return s_testFailurePoint == failurePoint;
+            return (s_testFailurePoint & failurePoint) != 0;
         }
 
         private sealed class ScopedFailurePoint : IDisposable

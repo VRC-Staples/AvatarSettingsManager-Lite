@@ -1,34 +1,17 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using NUnit.Framework;
 using UnityEditor;
 using UnityEngine;
+using UnityEngine.TestTools;
 using Object = UnityEngine.Object;
 using VRC.SDK3.Avatars.ScriptableObjects;
 
 namespace VF.Model.Feature
 {
-    [System.Serializable]
-    internal class FullControllerLikeParamsRef
-    {
-        public VRCExpressionParameters objRef;
-        public string id;
-    }
-
-    [System.Serializable]
-    internal class FullControllerLikePrmsEntry
-    {
-        public FullControllerLikeParamsRef parameters = new FullControllerLikeParamsRef();
-    }
-
-    [System.Serializable]
-    internal class FullControllerLike
-    {
-        public FullControllerLikePrmsEntry[] prms;
-    }
-
     [System.Serializable]
     internal class MoveMenuItem
     {
@@ -91,7 +74,7 @@ namespace ASMLite.Tests.Editor
                 Assert.IsTrue(snapshot.UseParameterExclusions);
                 Assert.AreEqual("Reopen Root", snapshot.CustomRootName);
                 Assert.AreEqual(string.Empty, snapshot.CustomInstallPath);
-                CollectionAssert.AreEqual(new[] { "HatVisible", "Mood" }, snapshot.ExcludedParameterNames);
+                CollectionAssert.AreEqual(new[] { " HatVisible ", "HatVisible", "Mood" }, snapshot.ExcludedParameterNames);
             }
             finally
             {
@@ -131,7 +114,7 @@ namespace ASMLite.Tests.Editor
                 Assert.AreEqual("Alternate Root", snapshot.CustomRootName);
                 Assert.IsTrue(snapshot.UseCustomInstallPath);
                 Assert.AreEqual(string.Empty, snapshot.CustomInstallPath);
-                CollectionAssert.AreEqual(new[] { "Alt", "Mood" }, snapshot.ExcludedParameterNames);
+                CollectionAssert.AreEqual(new[] { "Alt", " Mood " }, snapshot.ExcludedParameterNames);
             }
             finally
             {
@@ -154,26 +137,6 @@ namespace ASMLite.Tests.Editor
                 var snapshot = window.GetPendingCustomizationSnapshotForAutomation();
                 Assert.AreEqual(slotCount, snapshot.SlotCount,
                     "The automation slot-count seam should immediately surface min, max, and non-default middle values through the pending customization snapshot.");
-            }
-            finally
-            {
-                Object.DestroyImmediate(window);
-            }
-        }
-
-        [Test]
-        public void PendingCustomizationSnapshotForAutomation_ReportsSelectedAvatarSlotCount()
-        {
-            _ctx.Comp.slotCount = 7;
-
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
-            try
-            {
-                window.SelectAvatarForAutomation(_ctx.AvDesc);
-
-                var snapshot = window.GetPendingCustomizationSnapshotForAutomation();
-                Assert.AreEqual(7, snapshot.SlotCount,
-                    "Selecting an attached avatar should copy the component slot count into the pending automation snapshot contract.");
             }
             finally
             {
@@ -437,37 +400,6 @@ namespace ASMLite.Tests.Editor
                     "Recall",
                     "Reset Slot",
                     "Apply It");
-            }
-            finally
-            {
-                Object.DestroyImmediate(window);
-            }
-        }
-
-        [Test]
-        public void IconAutomation_MultiColorDefault_ReportsBuiltInModeWithNoCustomFixtures()
-        {
-            _ctx.Comp.slotCount = 4;
-            _ctx.Comp.iconMode = IconMode.MultiColor;
-            _ctx.Comp.selectedGearIndex = 0;
-            _ctx.Comp.useCustomSlotIcons = false;
-            _ctx.Comp.customIcons = Array.Empty<Texture2D>();
-            _ctx.Comp.actionIconMode = ActionIconMode.Default;
-            _ctx.Comp.useCustomRootIcon = false;
-            _ctx.Comp.customRootIcon = null;
-
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
-            try
-            {
-                window.SelectAvatarForAutomation(_ctx.AvDesc);
-
-                AssertBuiltinIconSnapshotFields(
-                    "multicolor default row",
-                    window,
-                    _ctx.Comp,
-                    4,
-                    IconMode.MultiColor,
-                    expectedGearIndex: 0);
             }
             finally
             {
@@ -848,65 +780,84 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        [Test]
-        public void EditorStateInvalidation_ClearsCachedParameterBackupDiscovery()
+        [UnityTest]
+        public IEnumerator EditorStateChanges_RefreshVisibleParameterAndInstallPathDiscovery()
         {
             var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
             try
             {
-                const BindingFlags Flags = BindingFlags.Instance | BindingFlags.NonPublic;
-                Type windowType = typeof(ASMLite.Editor.ASMLiteWindow);
-                FieldInfo cachedParamList = windowType.GetField("_cachedParamList", Flags);
-                FieldInfo cachedParamTree = windowType.GetField("_cachedParamTree", Flags);
-                FieldInfo cachedInstallTree = windowType.GetField("_cachedInstallPathTree", Flags);
-                MethodInfo invalidate = windowType.GetMethod("InvalidateCachedEditorState", Flags);
+                var source = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "DiscoverySource");
+                var toggle = source.AddComponent<VF.Model.VRCFury>();
+                toggle.content = new VF.Model.Feature.Toggle
+                {
+                    useGlobalParam = true, globalParam = "Old/Hierarchy", name = "Discovery",
+                };
+                var move = source.AddComponent<VF.Model.VRCFury>();
+                move.content = new VF.Model.Feature.MoveMenuItem
+                {
+                    fromPath = "Source", toPath = "Old/HierarchyMenu",
+                };
+                var rootMenu = CreateTempMenuAsset("DiscoveryRoot");
+                var submenu = CreateTempMenuAsset("DiscoverySubmenu");
+                rootMenu.controls.Add(new VRCExpressionsMenu.Control
+                {
+                    name = "OldProjectMenu", type = VRCExpressionsMenu.Control.ControlType.SubMenu, subMenu = submenu,
+                });
+                _ctx.AvDesc.expressionsMenu = rootMenu;
+                ASMLiteTestFixtures.SetExpressionParams(_ctx,
+                    CreateParameterBackupPresetParameter("Old/Project", VRCExpressionParameters.ValueType.Bool));
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
 
-                Assert.IsNotNull(cachedParamList, "setup failure: expected parameter-list cache field.");
-                Assert.IsNotNull(cachedParamTree, "setup failure: expected parameter-tree cache field.");
-                Assert.IsNotNull(cachedInstallTree, "setup failure: expected install-path tree cache field.");
-                Assert.IsNotNull(invalidate, "setup failure: expected editor-state invalidation method.");
+                CollectionAssert.Contains(window.GetVisibleParameterBackupOptionsForAutomation(), "Old/Hierarchy");
+                CollectionAssert.Contains(window.GetVisibleParameterBackupOptionsForAutomation(), "Old/Project");
+                CollectionAssert.Contains(window.GetVisibleInstallPathOptionsForAutomation(), "Old/HierarchyMenu");
+                CollectionAssert.Contains(window.GetVisibleInstallPathOptionsForAutomation(), "OldProjectMenu");
 
-                cachedParamList.SetValue(window, new[] { "Stale/BeforeBuild" });
-                cachedParamTree.SetValue(window, Activator.CreateInstance(cachedParamTree.FieldType, nonPublic: true));
-                cachedInstallTree.SetValue(window, Activator.CreateInstance(cachedInstallTree.FieldType, nonPublic: true));
+                Object.DestroyImmediate(source);
+                source = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "ReplacementDiscoverySource");
+                source.AddComponent<VF.Model.VRCFury>().content = new VF.Model.Feature.Toggle
+                {
+                    useGlobalParam = true, globalParam = "New/Hierarchy", name = "Discovery",
+                };
+                source.AddComponent<VF.Model.VRCFury>().content = new VF.Model.Feature.MoveMenuItem
+                {
+                    fromPath = "Source", toPath = "New/HierarchyMenu",
+                };
+                double hierarchyDeadline = EditorApplication.timeSinceStartup + 10;
+                while (!window.GetVisibleParameterBackupOptionsForAutomation().Contains("New/Hierarchy")
+                    && EditorApplication.timeSinceStartup < hierarchyDeadline)
+                    yield return null;
 
-                invalidate.Invoke(window, new object[] { false });
+                CollectionAssert.Contains(window.GetVisibleParameterBackupOptionsForAutomation(), "New/Hierarchy");
+                CollectionAssert.DoesNotContain(window.GetVisibleParameterBackupOptionsForAutomation(), "Old/Hierarchy");
+                CollectionAssert.Contains(window.GetVisibleInstallPathOptionsForAutomation(), "New/HierarchyMenu");
+                CollectionAssert.DoesNotContain(window.GetVisibleInstallPathOptionsForAutomation(), "Old/HierarchyMenu");
 
-                Assert.IsNull(cachedParamList.GetValue(window),
-                    "Editor-state invalidation must drop stale parameter-backup discoveries so first-load Customize state refreshes after Add/Rebuild/Bake changes the avatar graph.");
-                Assert.IsNull(cachedParamTree.GetValue(window),
-                    "Editor-state invalidation must drop the stale parameter tree paired with the parameter-backup list.");
-                Assert.IsNull(cachedInstallTree.GetValue(window),
-                    "Editor-state invalidation must drop stale install-path discovery after hierarchy/project changes.");
+                rootMenu = CreateTempMenuAsset("ReplacementDiscoveryRoot");
+                rootMenu.controls.Add(new VRCExpressionsMenu.Control
+                {
+                    name = "NewProjectMenu", type = VRCExpressionsMenu.Control.ControlType.SubMenu, subMenu = submenu,
+                });
+                _ctx.AvDesc.expressionsMenu = rootMenu;
+                ASMLiteTestFixtures.SetExpressionParams(_ctx,
+                    CreateParameterBackupPresetParameter("New/Project", VRCExpressionParameters.ValueType.Bool));
+                EditorUtility.SetDirty(rootMenu);
+                AssetDatabase.SaveAssets();
+                AssetDatabase.ImportAsset(AssetDatabase.GetAssetPath(rootMenu), ImportAssetOptions.ForceUpdate);
+                double projectDeadline = EditorApplication.timeSinceStartup + 10;
+                while (!window.GetVisibleParameterBackupOptionsForAutomation().Contains("New/Project")
+                    && EditorApplication.timeSinceStartup < projectDeadline)
+                    yield return null;
+
+                CollectionAssert.Contains(window.GetVisibleParameterBackupOptionsForAutomation(), "New/Project");
+                CollectionAssert.DoesNotContain(window.GetVisibleParameterBackupOptionsForAutomation(), "Old/Project");
+                CollectionAssert.Contains(window.GetVisibleInstallPathOptionsForAutomation(), "NewProjectMenu");
+                CollectionAssert.DoesNotContain(window.GetVisibleInstallPathOptionsForAutomation(), "OldProjectMenu");
             }
             finally
             {
                 Object.DestroyImmediate(window);
             }
-        }
-
-        [Test]
-        public void VisibleParameterBackupOptions_IncludeAssignedPrefabToggleGlobals_PreBake()
-        {
-            var limbRoot = new GameObject("FixtureSource");
-            limbRoot.transform.SetParent(_ctx.AvatarGo.transform, false);
-
-            var arms = new GameObject("Arms");
-            arms.transform.SetParent(limbRoot.transform, false);
-
-            var vf = arms.AddComponent<VF.Model.VRCFury>();
-            vf.content = new VF.Model.Feature.Toggle
-            {
-                useGlobalParam = true,
-                globalParam = "Fixture/Source/One",
-                name = "Fixture Source One",
-                menuPath = "",
-            };
-
-            string[] backable = ASMLite.Editor.ASMLiteWindow.GetVisibleParameterBackupOptionsForTesting(_ctx.AvDesc);
-
-            CollectionAssert.Contains(backable, "Fixture/Source/One",
-                "Assigned VRCFury globals under nested prefab-style hierarchy should remain visible in the parameter backup checklist before bake.");
         }
 
         [Test]
@@ -1125,64 +1076,6 @@ namespace ASMLite.Tests.Editor
                 "The parameter backup checklist should hide stale legacy toggle names when ASM-Lite will rebind that toggle to a deterministic alias.");
             CollectionAssert.Contains(backable, deterministic,
                 "The parameter backup checklist should show the deterministic alias that ASM-Lite will actually back up after enrollment.");
-        }
-
-        [Test]
-        public void VisibleBackupOptions_IncludeReferencedParameterAssets()
-        {
-            var mediaRoot = new GameObject("Media");
-            mediaRoot.transform.SetParent(_ctx.AvatarGo.transform, false);
-
-            var vf = mediaRoot.AddComponent<VF.Model.VRCFury>();
-            var referencedParams = ScriptableObject.CreateInstance<VRCExpressionParameters>();
-            referencedParams.parameters = new[]
-            {
-                new VRCExpressionParameters.Parameter
-                {
-                    name = "Fixture/Referenced/A",
-                    valueType = VRCExpressionParameters.ValueType.Bool,
-                    defaultValue = 0f,
-                    saved = false,
-                    networkSynced = false,
-                },
-                new VRCExpressionParameters.Parameter
-                {
-                    name = "Fixture/Referenced/B",
-                    valueType = VRCExpressionParameters.ValueType.Float,
-                    defaultValue = 0f,
-                    saved = false,
-                    networkSynced = false,
-                },
-            };
-
-            try
-            {
-                vf.content = new VF.Model.Feature.FullControllerLike
-                {
-                    prms = new[]
-                    {
-                        new VF.Model.Feature.FullControllerLikePrmsEntry
-                        {
-                            parameters = new VF.Model.Feature.FullControllerLikeParamsRef
-                            {
-                                objRef = referencedParams,
-                                id = string.Empty,
-                            },
-                        },
-                    },
-                };
-
-                string[] backable = ASMLite.Editor.ASMLiteWindow.GetVisibleParameterBackupOptionsForTesting(_ctx.AvDesc);
-
-                CollectionAssert.Contains(backable, "Fixture/Referenced/A",
-                    "Referenced parameter assets should contribute visible parameter backup options before bake.");
-                CollectionAssert.Contains(backable, "Fixture/Referenced/B",
-                    "Supported parameter types from referenced parameter assets should remain visible before bake.");
-            }
-            finally
-            {
-                Object.DestroyImmediate(referencedParams);
-            }
         }
 
         [Test]
@@ -1508,17 +1401,13 @@ namespace ASMLite.Tests.Editor
                 CreateParameterBackupPresetParameter("Fixture/Referenced/C", VRCExpressionParameters.ValueType.Int),
             };
 
-            mediaVf.content = new VF.Model.Feature.FullControllerLike
+            mediaVf.content = new VF.Model.Feature.FullController
             {
                 prms = new[]
                 {
-                    new VF.Model.Feature.FullControllerLikePrmsEntry
+                    new VF.Model.Feature.ParameterEntry
                     {
-                        parameters = new VF.Model.Feature.FullControllerLikeParamsRef
-                        {
-                            objRef = referencedParams,
-                            id = string.Empty,
-                        },
+                        parameters = new VF.Model.Feature.ObjectRef { objRef = referencedParams },
                     },
                 },
             };

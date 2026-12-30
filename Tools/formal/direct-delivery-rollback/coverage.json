@@ -1,0 +1,12 @@
+{
+  "sync_commit": "a6d825e8f179310027ddada9ec950436cf8e9562",
+  "source_sha256": {
+    "Packages/com.staples.asm-lite/Editor/ASMLiteDirectDeliveryTransaction.cs": "682ae70ff8898f10cdf8b0e7b64be550ef9b3e0f3f8bfe928c2ab921dd202db9",
+    "Packages/com.staples.asm-lite/Editor/ASMLiteDirectDeliveryRollbackSnapshot.cs": "793d1146b18a1d06b0f75931de8b410c6c9ecf312e76747fdef2c6200279be21",
+    "Packages/com.staples.asm-lite/Editor/ASMLiteBuilder.cs": "75694f013d99cce81dae57f3f52dcd69bcc1250b4da9093c1b5a844db3306532",
+    "Packages/com.staples.asm-lite/Editor/ASMLiteLifecycleVerification.cs": "f7fad5f79d5823e32dd1aa338d00636bc16a61e70147bffc28a4570773727494",
+    "Packages/com.staples.asm-lite/Editor/ASMLiteLifecycleTransactionService.cs": "2081216bd9c3aa4de074154b7b60a79d0e040a559de20dc6c8d007eb121b1ca0",
+    "Packages/com.staples.asm-lite/Editor/ASMLiteGeneratedAssetMirrorService.cs": "1051c5de6677702fd1b4d396a6f7651362b056e365f8ebb352a7754cdafaa44c"
+  },
+  "source_hash_mode": "crlf-to-lf"
+}

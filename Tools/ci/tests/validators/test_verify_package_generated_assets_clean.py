@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,14 +18,6 @@ PROTECTED_GENERATED_ASSET = Path(
 PROTECTED_GENERATED_ASSETS_META = Path("Packages/com.staples.asm-lite/GeneratedAssets.meta")
 PROTECTED_PREFAB = Path("Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab")
 PROTECTED_PREFAB_META = Path("Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab.meta")
-RECOVERY_COMMANDS = (
-    "git restore -- Packages/com.staples.asm-lite/GeneratedAssets "
-    "Packages/com.staples.asm-lite/GeneratedAssets.meta "
-    "Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab "
-    "Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab.meta\n"
-    "python3 /opt/data/skills/software-development/testing/scripts/"
-    "asm-lite-refresh-unity-test-project.py"
-)
 
 
 class VerifyPackageGeneratedAssetsCleanTests(unittest.TestCase):
@@ -60,7 +53,7 @@ class VerifyPackageGeneratedAssetsCleanTests(unittest.TestCase):
 
     def run_verifier(self) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            ["python3", str(VERIFIER)],
+            [sys.executable, str(VERIFIER)],
             cwd=self.repo,
             capture_output=True,
             text=True,
@@ -83,7 +76,8 @@ class VerifyPackageGeneratedAssetsCleanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Packages/com.staples.asm-lite/GeneratedAssets/example.asset", output)
         self.assertIn("Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab", output)
-        self.assertIn(RECOVERY_COMMANDS, output)
+        self.assertIn("python Tools/ci/validators/verify-package-generated-assets-clean.py", output)
+        self.assertNotIn("git restore", output)
 
     def test_reports_dirty_paths_and_recovery_commands_when_protected_meta_files_change(self) -> None:
         self.write_file(PROTECTED_GENERATED_ASSETS_META, "fileFormatVersion: 2\ndirty: true\n")
@@ -95,7 +89,8 @@ class VerifyPackageGeneratedAssetsCleanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Packages/com.staples.asm-lite/GeneratedAssets.meta", output)
         self.assertIn("Packages/com.staples.asm-lite/Prefabs/ASM-Lite.prefab.meta", output)
-        self.assertIn(RECOVERY_COMMANDS, output)
+        self.assertIn("python Tools/ci/validators/verify-package-generated-assets-clean.py", output)
+        self.assertNotIn("git restore", output)
 
     def test_ignores_dirty_paths_outside_package_generated_outputs(self) -> None:
         self.write_file(Path("README.md"), "unrelated\n")

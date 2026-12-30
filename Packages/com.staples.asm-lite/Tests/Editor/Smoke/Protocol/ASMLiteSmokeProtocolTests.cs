@@ -31,23 +31,6 @@ namespace ASMLite.Tests.Editor
         }
 
         [Test]
-        public void CommandRegistry_DocumentsProtocolPayloadsAndHostDispatchModes()
-        {
-            CollectionAssert.AreEquivalent(
-                new[] { "launch-session", "run-suite", "review-decision", "abort-run", "shutdown-session" },
-                ASMLiteSmokeCommandRegistry.AllCommandTypes.ToArray());
-
-            ASMLiteSmokeCommandDefinition launch = ASMLiteSmokeCommandRegistry.GetRequired("launch-session");
-            Assert.AreEqual("launchSession", launch.payloadFieldName);
-            Assert.AreEqual(ASMLiteSmokeCommandDispatchMode.StartupOnly, launch.dispatchMode,
-                "launch-session is consumed during host bootstrap; file-poll dispatch should reject a second launch-session command explicitly.");
-
-            CollectionAssert.AreEquivalent(
-                new[] { "run-suite", "review-decision", "abort-run", "shutdown-session" },
-                ASMLiteSmokeCommandRegistry.PolledCommandTypes.ToArray());
-        }
-
-        [Test]
         public void LoadEventFixture_PreservesOrderingAndProtocolFields()
         {
             var events = ASMLiteSmokeProtocol.LoadEventFixture("events.sample.ndjson");
@@ -114,7 +97,7 @@ namespace ASMLite.Tests.Editor
         private static string LoadFixtureJson(string fileName)
         {
             string fixturePath = Path.Combine(ASMLiteSmokeContractPaths.GetProtocolFixtureDirectory(), fileName);
-            return File.ReadAllText(fixturePath, Encoding.UTF8);
+            return File.ReadAllText(fixturePath, Encoding.UTF8).Replace("\r\n", "\n", StringComparison.Ordinal);
         }
 
         private static ASMLiteSmokeProtocolEvent CreateProtocolEvent(int eventSeq, string eventType, string commandId)

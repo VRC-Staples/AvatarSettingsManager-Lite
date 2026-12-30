@@ -3,9 +3,11 @@ using System.IO;
 using System.Linq;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEditor.Animations;
 using UnityEngine;
 using UnityEngine.TestTools;
 using VRC.SDK3.Avatars.Components;
+using VRC.SDK3.Avatars.ScriptableObjects;
 using ASMLite.Editor;
 
 namespace ASMLite.Tests.Editor
@@ -83,51 +85,10 @@ namespace ASMLite.Tests.Editor
 
                 Assert.AreEqual("Root Menu", snapshot.CustomRootName, "Selection sync should trim root name values.");
                 Assert.AreEqual(string.Empty, snapshot.CustomInstallPath, "Blank install paths should normalize to empty.");
-                CollectionAssert.AreEqual(new[] { "HatVisible", "BodyHue" }, snapshot.ExcludedParameterNames,
-                    "Selection sync should trim, de-dup, preserve first-seen order, and drop blank exclusions.");
+                CollectionAssert.AreEqual(new[] { " HatVisible ", "HatVisible", "BodyHue" }, snapshot.ExcludedParameterNames,
+                    "Selection sync should preserve exact nonblank exclusions in first-seen order.");
                 Assert.IsNotNull(snapshot.CustomIcons, "Selection sync should normalize null icon arrays to a safe empty array.");
                 Assert.AreEqual(0, snapshot.CustomIcons.Length, "Selection sync should clear stale icon arrays when component has null icons.");
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(window);
-            }
-        }
-
-        [Test]
-        public void SelectingAvatar_UsesLiveInstallPathValueInVisibleCustomizationSnapshot()
-        {
-            _ctx.Comp.useCustomInstallPath = true;
-            _ctx.Comp.customInstallPath = "Tools/Live";
-
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
-            try
-            {
-                window.SelectAvatarForAutomation(_ctx.AvDesc);
-                var snapshot = window.GetPendingCustomizationSnapshotForTesting();
-
-                Assert.AreEqual("Tools/Live", snapshot.CustomInstallPath,
-                    "Visible customization state should reflect the live install path after avatar selection.");
-            }
-            finally
-            {
-                UnityEngine.Object.DestroyImmediate(window);
-            }
-        }
-
-        [Test]
-        public void SelectingAvatar_NormalizesBlankLiveInstallPathInVisibleCustomizationSnapshot()
-        {
-            _ctx.Comp.customInstallPath = "   ";
-
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
-            try
-            {
-                window.SelectAvatarForAutomation(_ctx.AvDesc);
-                var snapshot = window.GetPendingCustomizationSnapshotForTesting();
-
-                Assert.AreEqual(string.Empty, snapshot.CustomInstallPath,
-                    "Visible customization state should normalize blank serialized install paths to an empty string.");
             }
             finally
             {
@@ -167,7 +128,7 @@ namespace ASMLite.Tests.Editor
             beforeMenus.arraySize = 0;
             beforePrms.arraySize = 0;
             beforeGlobalParams.arraySize = 0;
-            beforeSo.FindProperty("content.controller.objRef").objectReferenceValue = null;
+            // Keep the generated controller mirror as the ownership signal for missing enrollment.
             beforeSo.FindProperty("content.menu.objRef").objectReferenceValue = null;
             beforeSo.FindProperty("content.parameters.objRef").objectReferenceValue = null;
             beforeSo.ApplyModifiedPropertiesWithoutUndo();
@@ -246,9 +207,12 @@ namespace ASMLite.Tests.Editor
             Assert.GreaterOrEqual(healedBuildResult, 0,
                 $"Build should auto-heal stale FullController parameter wiring before generating assets. result={healedBuildResult}.");
 
-            var expectedParameters = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(ASMLiteAssetPaths.ExprParams);
+            var generatedController = ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp,
+                ASMLiteDriftProbe.ControllerObjectRefPath);
+            string generatedDirectory = Path.GetDirectoryName(AssetDatabase.GetAssetPath(generatedController)).Replace(Path.DirectorySeparatorChar, '/');
+            var expectedParameters = AssetDatabase.LoadAssetAtPath<VRCExpressionParameters>(generatedDirectory + "/ASMLite_Params.asset");
             Assert.IsNotNull(expectedParameters,
-                "Auto-heal validation requires the generated expression-parameters asset to exist.");
+                "Auto-heal validation requires the avatar-owned generated expression-parameters asset to exist.");
 
             var afterSo = new SerializedObject(vf);
             afterSo.Update();
@@ -282,6 +246,10 @@ namespace ASMLite.Tests.Editor
             Assert.IsTrue(ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiring(_ctx.Comp.gameObject, _ctx.Comp, "Scaffold Retarget Missing Wiring Setup"),
                 "Setup should create a live VF.Model.VRCFury FullController payload before retarget failure validation.");
 
+            string controllerPath = AssetDatabase.GetAssetPath(ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(
+                _ctx.Comp, ASMLiteDriftProbe.ControllerObjectRefPath));
+            string generatedDirectory = Path.GetDirectoryName(controllerPath).Replace('\\', '/');
+
             var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
             Assert.IsNotNull(vf,
                 "Setup should leave a live VF.Model.VRCFury component on the ASM-Lite object.");
@@ -297,23 +265,21 @@ namespace ASMLite.Tests.Editor
             so.FindProperty("content.parameters.objRef").objectReferenceValue = null;
             so.ApplyModifiedPropertiesWithoutUndo();
 
-            var missingControllerAssetPath = ASMLiteAssetPaths.FXController + ".bak-test";
-            AssetDatabase.MoveAsset(ASMLiteAssetPaths.FXController, missingControllerAssetPath);
+            var missingControllerAssetPath = controllerPath + ".bak-test";
+            Assert.AreEqual(string.Empty, AssetDatabase.MoveAsset(controllerPath, missingControllerAssetPath));
             AssetDatabase.Refresh();
             try
             {
                 LogAssert.Expect(LogType.Error,
-                    $"[ASM-Lite] Retarget Generated Assets Generated FX Repair: Generated FX controller file was not found at '{ASMLiteAssetPaths.FXController}'.");
-                LogAssert.Expect(LogType.Error,
-                    $"[ASM-Lite] BUILD-302: [ASM-Lite] Retarget Generated Assets: Generated FX controller repair failed before live FullController refresh. Context: '{ASMLiteAssetPaths.FXController}'. Remediation: Repair the generated FX controller before refreshing FullController wiring.");
+                    $"[ASM-Lite] BUILD-302: [ASM-Lite] Retarget Generated Assets: Required generated assets were missing under '{generatedDirectory}' while retargeting live FullController references. Context: '{generatedDirectory}'. Remediation: Ensure the generated FX controller, menu, and expression-parameters assets exist before retargeting live FullController references.");
 
-                bool retargeted = ASMLiteWindow.TryRetargetLiveFullControllerGeneratedAssetsForTesting(_ctx.Comp, ASMLiteAssetPaths.GeneratedDir);
+                bool retargeted = ASMLiteWindow.TryRetargetLiveFullControllerGeneratedAssetsForTesting(_ctx.Comp, generatedDirectory);
                 Assert.IsFalse(retargeted,
                     "Retargeting should fail closed when a required generated FullController asset is missing, instead of silently reporting success with partial preset-action wiring.");
             }
             finally
             {
-                AssetDatabase.MoveAsset(missingControllerAssetPath, ASMLiteAssetPaths.FXController);
+                Assert.AreEqual(string.Empty, AssetDatabase.MoveAsset(missingControllerAssetPath, controllerPath));
                 AssetDatabase.Refresh();
             }
         }
@@ -325,7 +291,8 @@ namespace ASMLite.Tests.Editor
             Assert.GreaterOrEqual(baselineBuildResult, 0,
                 $"Baseline build should succeed before simulating generated FX corruption. result={baselineBuildResult}.");
 
-            string controllerPath = ASMLiteAssetPaths.FXController;
+            string controllerPath = AssetDatabase.GetAssetPath(ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(
+                _ctx.Comp, ASMLiteDriftProbe.ControllerObjectRefPath));
             string fullPath = Path.GetFullPath(controllerPath);
             Assert.IsTrue(File.Exists(fullPath),
                 $"Generated FX controller must exist before corruption simulation at '{fullPath}'.");
@@ -347,10 +314,9 @@ namespace ASMLite.Tests.Editor
                 Assert.That(CountDanglingLocalFileIdsForTest(corruptedOnDisk), Is.GreaterThan(0),
                     "Corruption setup should leave at least one dangling local fileID reference in the generated FX controller text.");
 
-                LogAssert.Expect(LogType.Warning,
-                    new System.Text.RegularExpressions.Regex(@"^\[ASM-Lite\] Build: Detected \d+ dangling local fileID reference\(s\) in generated FX controller\. Clearing stale controller topology before rebuild\.$"));
-
-                int repairedBuildResult = ASMLiteBuilder.Build(_ctx.Comp);
+                int repairedBuildResult = -1;
+                ExpectInjectedControllerParserErrors(controllerPath, "5092237740239409533",
+                    () => repairedBuildResult = ASMLiteBuilder.Build(_ctx.Comp));
                 Assert.GreaterOrEqual(repairedBuildResult, 0,
                     $"Build should auto-repair dangling generated FX controller references instead of failing. result={repairedBuildResult}.");
 
@@ -366,8 +332,9 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        [Test]
-        public void RetargetLiveFullControllerGeneratedAssets_RepairsCorruptedGeneratedControllerBeforeRebinding()
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RetargetLiveFullControllerGeneratedAssets_RepairsCorruptedGeneratedControllerBeforeRebinding(bool inheritedFeature)
         {
             int buildResult = ASMLiteBuilder.Build(_ctx.Comp);
             Assert.GreaterOrEqual(buildResult, 0,
@@ -376,7 +343,21 @@ namespace ASMLite.Tests.Editor
             Assert.IsTrue(ASMLiteFullControllerWiring.TryRefreshLiveFullControllerWiring(_ctx.Comp.gameObject, _ctx.Comp, "Retarget Corruption Setup"),
                 "Setup should create a live VF.Model.VRCFury FullController payload before retarget corruption validation.");
 
-            string controllerPath = ASMLiteAssetPaths.FXController;
+            string controllerPath = AssetDatabase.GetAssetPath(ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(
+                _ctx.Comp, ASMLiteDriftProbe.ControllerObjectRefPath));
+            string generatedDirectory = Path.GetDirectoryName(controllerPath).Replace('\\', '/');
+            if (inheritedFeature)
+            {
+                var parent = _ctx.Comp.transform.parent;
+                UnityEngine.Object.DestroyImmediate(_ctx.Comp.gameObject);
+                var prefab = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
+                var instance = (GameObject)PrefabUtility.InstantiatePrefab(prefab, parent);
+                _ctx.Comp = instance.GetComponent<ASMLiteComponent>();
+                Assert.IsNotNull(_ctx.Comp);
+                var inheritedVf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(instance);
+                Assert.IsNotNull(PrefabUtility.GetCorrespondingObjectFromSource(inheritedVf),
+                    "The repair regression must start with an inherited feature, not an already localized component.");
+            }
             string fullPath = Path.GetFullPath(controllerPath);
             Assert.IsTrue(File.Exists(fullPath),
                 $"Generated FX controller must exist before corruption simulation at '{fullPath}'.");
@@ -397,12 +378,21 @@ namespace ASMLite.Tests.Editor
                 Assert.That(CountDanglingLocalFileIdsForTest(File.ReadAllText(fullPath)), Is.GreaterThan(0),
                     "Corruption setup should leave a dangling local fileID reference before retarget recovery runs.");
 
-                LogAssert.Expect(LogType.Warning,
-                    new System.Text.RegularExpressions.Regex(@"^\[ASM-Lite\] Retarget Generated Assets Generated FX Repair: Detected \d+ dangling local fileID reference\(s\) in generated FX controller\. Clearing stale controller topology before rebuild\.$"));
-
-                bool retargeted = ASMLiteWindow.TryRetargetLiveFullControllerGeneratedAssetsForTesting(_ctx.Comp, ASMLiteAssetPaths.GeneratedDir);
+                bool retargeted = false;
+                ExpectInjectedControllerParserErrors(controllerPath, "2225763566423020120",
+                    () => retargeted = ASMLiteWindow.TryRetargetLiveFullControllerGeneratedAssetsForTesting(_ctx.Comp, generatedDirectory));
                 Assert.IsTrue(retargeted,
                     "Retargeting should repair the corrupted generated FX controller before reapplying live FullController references.");
+
+                var liveVf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject);
+                Assert.IsNotNull(liveVf, "Repair must select the live replacement feature after the nested build.");
+                Assert.AreEqual(1, _ctx.Comp.GetComponents<MonoBehaviour>().Count(c => c != null && c.GetType().FullName == "VF.Model.VRCFury"));
+                Assert.AreEqual(controllerPath, ASMLiteTestFixtures.ReadSerializedObjectReference(liveVf, ASMLiteDriftProbe.ControllerObjectRefPath).AssetPath);
+                Assert.AreEqual(generatedDirectory + "/" + Path.GetFileName(ASMLiteAssetPaths.Menu),
+                    ASMLiteTestFixtures.ReadSerializedObjectReference(liveVf, ASMLiteDriftProbe.MenuObjectRefPath).AssetPath);
+                Assert.AreEqual(generatedDirectory + "/" + Path.GetFileName(ASMLiteAssetPaths.ExprParams),
+                    ASMLiteTestFixtures.ReadSerializedObjectReferenceFromAnyPath(liveVf, ASMLiteDriftProbe.ParametersObjectRefPath,
+                        ASMLiteDriftProbe.ParameterObjectRefPath, ASMLiteDriftProbe.ParameterLegacyObjectRefPath).AssetPath);
 
                 Assert.AreEqual(0, CountDanglingLocalFileIdsForTest(File.ReadAllText(fullPath)),
                     "Retarget-driven repair should clear dangling local fileID references from the generated FX controller text.");
@@ -499,39 +489,164 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void RemovePrefab_RemovesAsmLiteVrcFuryArtifactsFromAvatar()
         {
-            var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
+            var prefabRoot = ReplaceFixtureInstallationWithPrefab();
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
             try
             {
                 window.SelectAvatarForAutomation(_ctx.AvDesc);
 
-                ASMLiteTestFixtures.EnsureLiveFullControllerPayload(_ctx.Comp);
+                _ctx.Comp.useCustomInstallPath = true;
+                _ctx.Comp.customInstallPath = "Tools";
+                Assert.IsTrue(ASMLiteBuilder.TrySyncInstallPathRouting(_ctx.Comp));
+                var routingRoot = _ctx.AvatarGo.transform.Find("ASM-Lite Install Path Routing").gameObject;
 
-                var routingRoot = new GameObject("ASM-Lite Install Path Routing");
-                routingRoot.transform.SetParent(_ctx.AvatarGo.transform, false);
-                var routingVf = routingRoot.AddComponent<VF.Model.VRCFury>();
-                routingVf.content = new VF.Model.Feature.MoveMenuItem
-                {
-                    fromPath = "Settings Manager",
-                    toPath = "Tools/Settings Manager",
-                };
+                window.RemovePrefabForAutomation();
 
-                Assert.AreEqual(2, _ctx.AvatarGo.GetComponentsInChildren<VF.Model.VRCFury>(true).Length,
-                    "Removal regression setup should include both the live FullController VRCFury component and the install-path routing helper.");
-
-                Assert.DoesNotThrow(() => window.RemovePrefabForAutomation(),
-                    "RemovePrefab should safely remove ASM-Lite and any VRCFury helper artifacts without surfacing editor exceptions during teardown.");
-
-                Assert.IsNull(_ctx.AvDesc.GetComponentInChildren<ASMLiteComponent>(true),
-                    "RemovePrefab should remove the ASM-Lite component hierarchy from the avatar.");
-                Assert.IsNull(_ctx.AvatarGo.transform.Find("ASM-Lite Install Path Routing"),
-                    "RemovePrefab should also remove the install-path routing helper object so no orphaned VRCFury helper remains on the avatar.");
-                Assert.AreEqual(0, _ctx.AvatarGo.GetComponentsInChildren<VF.Model.VRCFury>(true).Length,
-                    "RemovePrefab should leave no ASM-Lite-owned VRCFury components behind after teardown.");
+                Assert.IsTrue(prefabRoot == null, "Remove should destroy the bare shipped prefab instance.");
+                Assert.IsTrue(routingRoot == null, "Remove should destroy the proven ASM-Lite routing helper.");
+                Assert.IsTrue(_ctx.AvatarGo != null, "Removing the installation must not delete the avatar.");
             }
             finally
             {
                 UnityEngine.Object.DestroyImmediate(window);
             }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RemovePrefab_PreservesCustomHostAndUnrelatedRouting(bool useAvatarRoot)
+        {
+            if (useAvatarRoot)
+            {
+                UnityEngine.Object.DestroyImmediate(_ctx.Comp.gameObject);
+                _ctx.Comp = _ctx.AvatarGo.AddComponent<ASMLiteComponent>();
+            }
+
+            var host = _ctx.Comp.gameObject;
+            var child = ASMLiteTestFixtures.CreateChild(host, "User Child");
+            var feature = host.AddComponent<VF.Model.VRCFury>();
+            feature.content = new VF.Model.Feature.MoveMenuItem { fromPath = "User", toPath = "Tools/User" };
+            var nameCollision = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "ASM-Lite Install Path Routing");
+            nameCollision.AddComponent<VF.Model.VRCFury>().content =
+                new VF.Model.Feature.MoveMenuItem { fromPath = "User", toPath = "Tools/User" };
+
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try
+            {
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
+                window.RemovePrefabForAutomation();
+
+                Assert.IsTrue(_ctx.Comp == null, "Remove should take the ASM-Lite component off the custom host.");
+                Assert.AreSame(host.transform, child.transform.parent);
+                Assert.AreSame(feature, host.GetComponent<VF.Model.VRCFury>());
+                Assert.AreSame(_ctx.AvatarGo.transform, nameCollision.transform.parent);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(window);
+            }
+        }
+
+        [Test]
+        public void RemovePrefab_PreservesPrefabHostWithUserChild()
+        {
+            var prefabRoot = ReplaceFixtureInstallationWithPrefab();
+            var userChild = ASMLiteTestFixtures.CreateChild(prefabRoot, "User Child");
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try
+            {
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
+                window.RemovePrefabForAutomation();
+
+                Assert.AreSame(prefabRoot.transform, userChild.transform.parent);
+                Assert.IsTrue(_ctx.Comp == null);
+                Assert.IsTrue(prefabRoot.GetComponent<VF.Model.VRCFury>() == null,
+                    "Remove should strip the owned FullController without deleting the user's child.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(window);
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public void RemoveOrDetach_MixedFullControllerLeavesInstallationAndRoutingIntact(bool detach)
+        {
+            var prefabRoot = ReplaceFixtureInstallationWithPrefab();
+            _ctx.Comp.useCustomInstallPath = true;
+            _ctx.Comp.customInstallPath = "Tools";
+            Assert.IsTrue(ASMLiteBuilder.TrySyncInstallPathRouting(_ctx.Comp));
+            var route = _ctx.AvatarGo.transform.Find("ASM-Lite Install Path Routing").gameObject;
+            var feature = ASMLiteFullControllerWiring.FindLiveVrcFuryComponent(prefabRoot);
+            Assert.IsNotNull(feature);
+            using (var serialized = new SerializedObject(feature))
+            {
+                serialized.FindProperty("content.toggleParam").stringValue = "UserToggle";
+                serialized.ApplyModifiedPropertiesWithoutUndo();
+            }
+
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try
+            {
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
+
+                LogAssert.Expect(LogType.Error, "[ASM-Lite] The installation host has VRCFury wiring not owned solely by ASM-Lite. Move unrelated features to another object before retrying.");
+                if (detach)
+                    window.DetachForAutomation();
+                else
+                    window.RemovePrefabForAutomation();
+
+                Assert.AreSame(_ctx.Comp, prefabRoot.GetComponent<ASMLiteComponent>());
+                using var after = new SerializedObject(feature);
+                Assert.AreEqual("UserToggle", after.FindProperty("content.toggleParam").stringValue);
+                Assert.AreSame(_ctx.AvatarGo.transform, route.transform.parent);
+                Assert.AreEqual(ASMLiteInstallationState.NotInstalled, ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null),
+                    "Unsafe detach must not bake runtime data before rejecting ownership.");
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(window);
+            }
+        }
+
+        [Test]
+        public void Detach_PreservesAvatarRootAndUserChild()
+        {
+            UnityEngine.Object.DestroyImmediate(_ctx.Comp.gameObject);
+            _ctx.Comp = _ctx.AvatarGo.AddComponent<ASMLiteComponent>();
+            var userChild = ASMLiteTestFixtures.CreateChild(_ctx.AvatarGo, "User Child");
+            var collider = _ctx.AvatarGo.AddComponent<BoxCollider>();
+            var feature = _ctx.AvatarGo.AddComponent<VF.Model.VRCFury>();
+            feature.content = new VF.Model.Feature.MoveMenuItem { fromPath = "User", toPath = "Tools/User" };
+            ASMLiteTestFixtures.AddExpressionParam(_ctx, "UserToggle", VRCExpressionParameters.ValueType.Bool);
+
+            var window = ScriptableObject.CreateInstance<ASMLiteWindow>();
+            try
+            {
+                window.SelectAvatarForAutomation(_ctx.AvDesc);
+                window.DetachForAutomation();
+
+                Assert.IsTrue(_ctx.Comp == null, "Detach should remove only the editable ASM-Lite components from the avatar root.");
+                CollectionAssert.AreEqual(new[] { feature }, _ctx.AvatarGo.GetComponents<VF.Model.VRCFury>(),
+                    "Detach should keep the unrelated feature without leaving a second ASM-Lite delivery path.");
+                Assert.AreSame(collider, _ctx.AvatarGo.GetComponent<BoxCollider>());
+                Assert.AreSame(_ctx.AvatarGo.transform, userChild.transform.parent);
+                Assert.AreEqual(ASMLiteInstallationState.Detached, ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, null));
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(window);
+            }
+        }
+
+        private GameObject ReplaceFixtureInstallationWithPrefab()
+        {
+            UnityEngine.Object.DestroyImmediate(_ctx.Comp.gameObject);
+            var template = AssetDatabase.LoadAssetAtPath<GameObject>(ASMLiteAssetPaths.Prefab);
+            var instance = (GameObject)PrefabUtility.InstantiatePrefab(template, _ctx.AvatarGo.transform);
+            _ctx.Comp = instance.GetComponent<ASMLiteComponent>();
+            return instance;
         }
 
         [Test]
@@ -659,8 +774,8 @@ namespace ASMLite.Tests.Editor
 
                 Assert.AreEqual("Custom Root", component.customRootName, "Selected avatar root name should be trimmed before serialization.");
                 Assert.AreEqual(string.Empty, component.customInstallPath, "Null install path should normalize to empty before serialization.");
-                CollectionAssert.AreEqual(new[] { "ParamA", "ParamB" }, component.excludedParameterNames,
-                    "Selected avatar exclusions should be trimmed, de-duplicated, and scrubbed of blanks before serialization.");
+                CollectionAssert.AreEqual(new[] { "ParamA", " ParamB " }, component.excludedParameterNames,
+                    "Selected avatar exclusions should retain exact spelling, drop blanks, and de-duplicate before serialization.");
 
                 var wiredVf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(component.gameObject);
                 Assert.IsNotNull(wiredVf, "Add prefab should keep a live VF.Model.VRCFury component for bake wiring.");
@@ -677,7 +792,7 @@ namespace ASMLite.Tests.Editor
 
                 Assert.IsNull(component.customIcons[0],
                     "Mutating the previously captured customization snapshot must not mutate serialized icon data on the newly added prefab.");
-                CollectionAssert.AreEqual(new[] { "ParamA", "ParamB" }, component.excludedParameterNames,
+                CollectionAssert.AreEqual(new[] { "ParamA", " ParamB " }, component.excludedParameterNames,
                     "Mutating the previously captured customization snapshot must not mutate serialized exclusion data on the newly added prefab.");
             }
             finally
@@ -769,10 +884,19 @@ namespace ASMLite.Tests.Editor
             _ctx.Comp.useVendorizedGeneratedAssets = true;
             _ctx.Comp.vendorizedGeneratedAssetsPath = "  Assets/ASM-Lite/TestAvatar/GeneratedAssets  ";
 
-            var stale = new GameObject("prms");
+            var authored = new GameObject("prms");
+            authored.transform.SetParent(_ctx.Comp.transform);
+            Assert.IsFalse(ASMLitePrefabCreator.HasStalePrmsEntry(_ctx.Comp.gameObject));
+            var stale = new GameObject("ASMLite_prms");
             stale.transform.SetParent(_ctx.Comp.transform);
-
-            int oldComponentInstanceId = _ctx.Comp.GetInstanceID();
+            ASMLiteFullControllerWiring.ConfigurePrefabRoot(stale, _ctx.Comp);
+            var registration = new SerializedObject(ASMLiteTestFixtures.FindLiveVrcFuryComponent(stale));
+            registration.FindProperty("content.controllers").ClearArray();
+            registration.FindProperty("content.menus").ClearArray();
+            registration.FindProperty("content.controller.objRef").objectReferenceValue = null;
+            registration.FindProperty("content.menu.objRef").objectReferenceValue = null;
+            registration.ApplyModifiedPropertiesWithoutUndo();
+            Assert.IsTrue(ASMLitePrefabCreator.HasStalePrmsEntry(_ctx.Comp.gameObject));
 
             var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
             try
@@ -783,8 +907,12 @@ namespace ASMLite.Tests.Editor
 
                 var rebuilt = _ctx.AvDesc.GetComponentInChildren<ASMLiteComponent>(true);
                 Assert.IsNotNull(rebuilt, "Migration rebuild should leave an ASMLiteComponent on the avatar.");
-                Assert.AreNotEqual(oldComponentInstanceId, rebuilt.GetInstanceID(),
-                    "Stale prms migration should replace the old component instance.");
+                Assert.AreSame(_ctx.Comp, rebuilt, "Registration migration must not replace the host.");
+                Assert.AreSame(rebuilt.transform, authored.transform.parent);
+                Assert.AreSame(rebuilt.transform, stale.transform.parent);
+                registration.Update();
+                Assert.AreEqual(0, registration.FindProperty("content.prms").arraySize);
+                Assert.IsNull(registration.FindProperty("content.parameters.objRef").objectReferenceValue);
 
                 Assert.AreEqual(6, rebuilt.slotCount, "Migration rebuild should preserve slotCount.");
                 Assert.AreEqual(IconMode.Custom, rebuilt.iconMode, "Migration rebuild should preserve icon mode.");
@@ -801,8 +929,8 @@ namespace ASMLite.Tests.Editor
                     "Migration rebuild should normalize and preserve root name values.");
                 Assert.AreEqual(string.Empty, rebuilt.customInstallPath,
                     "Migration rebuild should normalize blank install path values.");
-                CollectionAssert.AreEqual(new[] { "Mood", "Hue" }, rebuilt.excludedParameterNames,
-                    "Migration rebuild should preserve sanitized exclusion names.");
+                CollectionAssert.AreEqual(new[] { "Mood", " Mood", "Hue " }, rebuilt.excludedParameterNames,
+                    "Migration rebuild should preserve exact nonblank exclusion names.");
                 string rebuiltVendorizedPath = rebuilt.vendorizedGeneratedAssetsPath;
                 AssertCanonicalVendorizedGeneratedAssetsPath(rebuiltVendorizedPath,
                     "Migration rebuild should preserve the canonical vendorized payload path.");
@@ -854,8 +982,7 @@ namespace ASMLite.Tests.Editor
 
                 AssertInstallPathRoutingHelper("Settings Manager", "Tools/Rollback/Settings Manager",
                     "Vendorize rollback setup should establish deterministic install-path routing before failure injection.");
-                AssertLiveFullControllerReferencesUnderPrefix(ASMLiteAssetPaths.GeneratedDir,
-                    "Vendorize rollback setup should leave live FullController references on package-managed generated assets.");
+                var baselineReferences = ReadGeneratedFullControllerReferences();
                 string baselineExprPath = AssetDatabase.GetAssetPath(_ctx.AvDesc.expressionParameters)?.Replace('\\', '/');
                 string baselineMenuPath = AssetDatabase.GetAssetPath(_ctx.AvDesc.expressionsMenu)?.Replace('\\', '/');
                 int baselineFxIndex = FindFxLayerIndex();
@@ -894,9 +1021,10 @@ namespace ASMLite.Tests.Editor
                     "Vendorize rollback should preserve the avatar FX layer after live retarget failure.");
                 Assert.AreEqual(baselineFxController, _ctx.AvDesc.baseAnimationLayers[fxIndex].animatorController,
                     "Vendorize rollback should preserve the avatar FX controller assignment that existed before vendorize failure injection.");
-                AssertLiveFullControllerReferencesUnderPrefix(ASMLiteAssetPaths.GeneratedDir,
-                    "Vendorize rollback should restore live FullController references back to package-managed assets after live retarget failure.");
-                Assert.AreEqual(string.Empty, ASMLiteTestFixtures.ReadSerializedMenuPrefix(EnsureLiveFullControllerPayload(_ctx.Comp)),
+                CollectionAssert.AreEqual(baselineReferences, ReadGeneratedFullControllerReferences(),
+                    "Vendorize rollback must restore all actual pre-action FullController references.");
+                Assert.AreEqual(string.Empty, ASMLiteTestFixtures.ReadSerializedMenuPrefix(
+                    ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp.gameObject)),
                     "Vendorize rollback should keep prefab-instance FullController prefix overrides cleared after live retarget failure.");
                 Assert.AreEqual(ASMLiteInstallationState.PackageManaged,
                     ASMLiteWindow.GetAsmLiteToolState(_ctx.AvDesc, _ctx.Comp),
@@ -934,8 +1062,7 @@ namespace ASMLite.Tests.Editor
 
                 AssertInstallPathRoutingHelper("Settings Manager", "Tools/DetachRollback/Settings Manager",
                     "Detach rollback setup should establish deterministic install-path routing before failure injection.");
-                AssertLiveFullControllerReferencesUnderPrefix(ASMLiteAssetPaths.GeneratedDir,
-                    "Detach rollback setup should leave live FullController references on package-managed generated assets.");
+                var baselineReferences = ReadGeneratedFullControllerReferences();
                 string baselineExprPath = AssetDatabase.GetAssetPath(_ctx.AvDesc.expressionParameters)?.Replace('\\', '/');
                 string baselineMenuPath = AssetDatabase.GetAssetPath(_ctx.AvDesc.expressionsMenu)?.Replace('\\', '/');
                 int baselineFxIndex = FindFxLayerIndex();
@@ -975,8 +1102,8 @@ namespace ASMLite.Tests.Editor
                     "Detach rollback should preserve the avatar FX layer after verify-stage failure.");
                 Assert.AreEqual(baselineFxController, _ctx.AvDesc.baseAnimationLayers[fxIndex].animatorController,
                     "Detach rollback should preserve the avatar FX controller assignment that existed before failure injection.");
-                AssertLiveFullControllerReferencesUnderPrefix(ASMLiteAssetPaths.GeneratedDir,
-                    "Detach rollback should restore live FullController references back to package-managed assets after verify-stage failure.");
+                CollectionAssert.AreEqual(baselineReferences, ReadGeneratedFullControllerReferences(),
+                    "Detach rollback must restore all actual pre-action FullController references.");
                 AssertInstallPathRoutingHelper("Settings Manager", "Tools/DetachRollback/Settings Manager",
                     "Detach rollback should preserve install-path routing after verify-stage failure.");
                 Assert.AreEqual(ASMLiteInstallationState.NotInstalled,
@@ -992,7 +1119,7 @@ namespace ASMLite.Tests.Editor
         [Test]
         public void BakeAssets_RewritesLivePrefixDeterministically_WhenCustomizationFlipsEnabledDisabledAndBlank()
         {
-            var vf = EnsureLiveFullControllerPayload(_ctx.Comp);
+            var vf = ASMLiteTestFixtures.EnsureLiveFullControllerPayload(_ctx.Comp);
 
             var window = ScriptableObject.CreateInstance<ASMLite.Editor.ASMLiteWindow>();
             try
@@ -1002,19 +1129,19 @@ namespace ASMLite.Tests.Editor
                 _ctx.Comp.useCustomInstallPath = true;
                 _ctx.Comp.customInstallPath = "  Avatars/Primary  ";
                 window.RebuildForAutomation();
-                Assert.AreEqual("Avatars/Primary", ReadSerializedMenuPrefix(vf),
+                Assert.AreEqual("Avatars/Primary", ASMLiteTestFixtures.ReadSerializedMenuPrefix(vf),
                     "Enabled custom install path should serialize trimmed FullController prefix on live bake.");
 
                 _ctx.Comp.useCustomInstallPath = false;
                 _ctx.Comp.customInstallPath = "Avatars/ShouldNotPersist";
                 window.RebuildForAutomation();
-                Assert.AreEqual(string.Empty, ReadSerializedMenuPrefix(vf),
+                Assert.AreEqual(string.Empty, ASMLiteTestFixtures.ReadSerializedMenuPrefix(vf),
                     "Disabled custom install path should reset FullController prefix to legacy empty value.");
 
                 _ctx.Comp.useCustomInstallPath = true;
                 _ctx.Comp.customInstallPath = "   ";
                 window.RebuildForAutomation();
-                Assert.AreEqual(string.Empty, ReadSerializedMenuPrefix(vf),
+                Assert.AreEqual(string.Empty, ASMLiteTestFixtures.ReadSerializedMenuPrefix(vf),
                     "Enabled whitespace-only custom install path should collapse to legacy empty FullController prefix.");
             }
             finally
@@ -1054,9 +1181,10 @@ namespace ASMLite.Tests.Editor
             }
         }
 
-        private static int CountDanglingLocalFileIdsForTest(string controllerText)
+        internal static int CountDanglingLocalFileIdsForTest(string controllerText)
         {
             Assert.IsNotNull(controllerText, "Controller text should not be null when scanning for dangling file IDs.");
+            controllerText = ASMLiteGeneratedOutputSnapshot.NormalizeNewlines(controllerText);
 
             var definedIds = System.Text.RegularExpressions.Regex.Matches(controllerText, @"^--- !u!\d+ &(-?\d+)$", System.Text.RegularExpressions.RegexOptions.Multiline)
                 .Cast<System.Text.RegularExpressions.Match>()
@@ -1078,7 +1206,7 @@ namespace ASMLite.Tests.Editor
             return danglingCount;
         }
 
-        private static void AssertCanonicalVendorizedGeneratedAssetsPath(string vendorizedPath, string assertionMessage)
+        private void AssertCanonicalVendorizedGeneratedAssetsPath(string vendorizedPath, string assertionMessage)
         {
             Assert.IsFalse(string.IsNullOrWhiteSpace(vendorizedPath),
                 assertionMessage + " Expected a populated vendorized generated-assets path.");
@@ -1086,8 +1214,9 @@ namespace ASMLite.Tests.Editor
             string normalizedPath = vendorizedPath.Replace('\\', '/').Trim();
             Assert.AreEqual(normalizedPath, vendorizedPath,
                 assertionMessage + " Expected the vendorized generated-assets path to already be normalized.");
-            Assert.IsTrue(normalizedPath.StartsWith("Assets/ASM-Lite/TestAvatar", StringComparison.Ordinal),
-                assertionMessage + " Expected the vendorized generated-assets path to stay under the TestAvatar vendorized root.");
+            Assert.IsTrue(AssetDatabase.IsValidFolder(normalizedPath), assertionMessage);
+            var ownership = ASMLiteGeneratedAssetMirrorService.ValidateVendorizedFolderForDelete(_ctx.AvDesc, normalizedPath);
+            Assert.IsTrue(ownership.Success, assertionMessage + " " + ownership.Message);
             Assert.IsTrue(normalizedPath.EndsWith("/GeneratedAssets", StringComparison.Ordinal),
                 assertionMessage + " Expected the vendorized generated-assets path to end with '/GeneratedAssets'.");
         }
@@ -1127,62 +1256,44 @@ namespace ASMLite.Tests.Editor
                 assertionMessage + " Unexpected routing helper destination path.");
         }
 
-        private void AssertLiveFullControllerReferencesUnderPrefix(string expectedPrefix, string assertionMessage)
+        private static void ExpectInjectedControllerParserErrors(string controllerPath, string injectedFileId, Action operation)
         {
-            var vf = ASMLiteTestFixtures.FindLiveVrcFuryComponent(_ctx.Comp != null ? _ctx.Comp.gameObject : null);
-            Assert.IsNotNull(vf,
-                assertionMessage + " Expected a live VF.Model.VRCFury component on the ASM-Lite object.");
-
-            string normalizedPrefix = expectedPrefix.Replace('\\', '/').TrimEnd('/');
-            var controllerReference = ASMLiteTestFixtures.ReadSerializedObjectReference(vf, ASMLiteDriftProbe.ControllerObjectRefPath);
-            var menuReference = ASMLiteTestFixtures.ReadSerializedObjectReference(vf, ASMLiteDriftProbe.MenuObjectRefPath);
-            var parametersReference = ASMLiteTestFixtures.ReadSerializedObjectReferenceFromAnyPath(
-                vf,
-                ASMLiteDriftProbe.ParametersObjectRefPath,
-                ASMLiteDriftProbe.ParameterObjectRefPath,
-                ASMLiteDriftProbe.ParameterLegacyObjectRefPath);
-
-            Assert.IsTrue(controllerReference.HasReference,
-                assertionMessage + " Expected a populated FullController FX controller reference.");
-            Assert.IsTrue(menuReference.HasReference,
-                assertionMessage + " Expected a populated FullController menu reference.");
-            Assert.IsTrue(parametersReference.HasReference,
-                assertionMessage + " Expected a populated FullController parameter reference.");
-            Assert.IsTrue(controllerReference.AssetPath.StartsWith(normalizedPrefix, StringComparison.Ordinal),
-                assertionMessage + $" Expected the FullController FX controller reference to point at the expected generated-assets prefix. expectedPrefix='{normalizedPrefix}', actual='{controllerReference.AssetPath}', property='{controllerReference.PropertyPath}'.");
-            Assert.IsTrue(menuReference.AssetPath.StartsWith(normalizedPrefix, StringComparison.Ordinal),
-                assertionMessage + $" Expected the FullController menu reference to point at the expected generated-assets prefix. expectedPrefix='{normalizedPrefix}', actual='{menuReference.AssetPath}', property='{menuReference.PropertyPath}'.");
-            Assert.IsTrue(parametersReference.AssetPath.StartsWith(normalizedPrefix, StringComparison.Ordinal),
-                assertionMessage + $" Expected the FullController parameter reference to point at the expected generated-assets prefix. expectedPrefix='{normalizedPrefix}', actual='{parametersReference.AssetPath}', property='{parametersReference.PropertyPath}'.");
-        }
-
-        private static VF.Model.VRCFury EnsureLiveFullControllerPayload(ASMLiteComponent component)
-        {
-            var vf = component.GetComponent<VF.Model.VRCFury>();
-            if (vf == null)
-                vf = component.gameObject.AddComponent<VF.Model.VRCFury>();
-
-            vf.content = new VF.Model.Feature.FullController
+            string sourceError = $"Broken text PPtr in file({controllerPath}). Local file identifier ({injectedFileId}) doesn't exist!";
+            string avatarFolder = Path.GetDirectoryName(Path.GetDirectoryName(controllerPath)).Replace('\\', '/');
+            var stagedError = new System.Text.RegularExpressions.Regex(
+                "^Broken text PPtr in file\\(" + System.Text.RegularExpressions.Regex.Escape(avatarFolder)
+                + "/GeneratedAssets__stage__[a-f0-9]{8}/ASMLite_FX\\.controller\\)\\. Local file identifier \\("
+                + injectedFileId + "\\) doesn't exist!$");
+            var parserErrors = new System.Collections.Generic.List<string>();
+            void CaptureParserError(string message, string stackTrace, LogType type)
             {
-                menus = new[]
-                {
-                    new VF.Model.Feature.MenuEntry()
-                }
-            };
+                if (type == LogType.Error && (message == sourceError || stagedError.IsMatch(message)))
+                    parserErrors.Add(message);
+            }
 
-            return vf;
+            Application.logMessageReceived += CaptureParserError;
+            try { operation(); }
+            finally
+            {
+                Application.logMessageReceived -= CaptureParserError;
+                // Unity can import the same corrupt source more than once in this synchronous operation.
+                foreach (string error in parserErrors)
+                    LogAssert.Expect(LogType.Error, error);
+                LogAssert.Expect(LogType.Warning,
+                    new System.Text.RegularExpressions.Regex(@"^\[ASM-Lite\] Build staged FX: Detected \d+ dangling local fileID reference\(s\) in generated FX controller\. Clearing stale controller topology before rebuild\.$"));
+            }
         }
 
-        private static string ReadSerializedMenuPrefix(VF.Model.VRCFury vf)
+        private UnityEngine.Object[] ReadGeneratedFullControllerReferences()
         {
-            var serializedVf = new SerializedObject(vf);
-            serializedVf.Update();
-
-            var prefixProperty = serializedVf.FindProperty("content.menus.Array.data[0].prefix");
-            Assert.IsNotNull(prefixProperty,
-                "Expected serialized FullController menu prefix field at content.menus.Array.data[0].prefix.");
-
-            return prefixProperty.stringValue;
+            return new UnityEngine.Object[]
+            {
+                ASMLiteTestFixtures.ReadGeneratedAsset<AnimatorController>(_ctx.Comp, ASMLiteDriftProbe.ControllerObjectRefPath),
+                ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionsMenu>(_ctx.Comp, ASMLiteDriftProbe.MenuObjectRefPath),
+                ASMLiteTestFixtures.ReadGeneratedAsset<VRCExpressionParameters>(_ctx.Comp,
+                    ASMLiteDriftProbe.ParametersObjectRefPath, ASMLiteDriftProbe.ParameterObjectRefPath,
+                    ASMLiteDriftProbe.ParameterLegacyObjectRefPath),
+            };
         }
     }
 }

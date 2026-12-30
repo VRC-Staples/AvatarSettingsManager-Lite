@@ -1,7 +1,8 @@
 using System;
-using System.Collections.Generic;
+using System.Linq;
 using UnityEditor;
 using UnityEditor.Animations;
+using UnityEngine;
 using VRC.SDK3.Avatars.Components;
 using VRC.SDK3.Avatars.ScriptableObjects;
 
@@ -58,7 +59,7 @@ namespace ASMLite.Editor
             if (!VerifyComponentVendorizedState(component, expectedUseVendorized: false, expectedPath: string.Empty, out failureMessage, out failureContext))
                 return false;
 
-            if (!VerifyLiveFullControllerReferencesUnderPrefix(component, ASMLiteAssetPaths.GeneratedDir, out failureMessage, out failureContext))
+            if (!VerifyLiveFullControllerReferencesUnderPrefix(component, ASMLiteAssetPaths.ResolveGeneratedDirectory(component), out failureMessage, out failureContext))
                 return false;
 
             if (AssetDatabase.IsValidFolder(vendorizedDir))
@@ -97,18 +98,32 @@ namespace ASMLite.Editor
                 && ResolveToolState(avatar, component) == ASMLiteInstallationState.PackageManaged;
         }
 
-        internal static bool VerifyVendorizedRollbackState(
-            ASMLiteComponent component,
+        internal static bool VerifyGeneratedAssetBackupsUnreferenced(
             VRCAvatarDescriptor avatar,
-            string vendorizedDir,
             out string failureMessage,
-            out string failureContext)
+            out string failureContext,
+            params ASMLiteGeneratedAssetMirrorResult[] pendingGraphs)
         {
-            return VerifyAttachedVendorizeState(component, avatar, vendorizedDir, out failureMessage, out failureContext)
-                && ResolveToolState(avatar, component) == ASMLiteInstallationState.Vendorized;
+            foreach (var inspection in InspectGeneratedAssetBackups(avatar, forDeletion: false, pendingGraphs))
+            {
+                if (inspection.FailureMessage == null)
+                    continue;
+                failureMessage = inspection.FailureMessage;
+                failureContext = inspection.FailureContext;
+                return false;
+            }
+            failureMessage = failureContext = string.Empty;
+            return true;
         }
 
+        internal static ASMLiteGeneratedAssetBackupRetirement.Inspection[] InspectGeneratedAssetBackups(
+            VRCAvatarDescriptor avatar,
+            bool forDeletion,
+            params ASMLiteGeneratedAssetMirrorResult[] pendingGraphs) =>
+            ASMLiteGeneratedAssetBackupRetirement.Inspect(avatar, forDeletion, HasAvatarGeneratedReferencesUnderPrefix, pendingGraphs);
+
         internal static bool VerifyDirectDeliveryState(
+            ASMLiteComponent component,
             VRCAvatarDescriptor avatar,
             ASMLiteInstallationState expectedDetachedState,
             string vendorizedDir,
@@ -122,9 +137,21 @@ namespace ASMLite.Editor
                 return false;
             }
 
-            if (!HasAsmLiteRuntimeMarkers(avatar))
+            string generatedDir = expectedDetachedState == ASMLiteInstallationState.Vendorized
+                ? NormalizeOptionalPath(vendorizedDir) : ASMLiteAssetPaths.ResolveGeneratedDirectory(component);
+            var presets = AssetDatabase.LoadAssetAtPath<VRCExpressionsMenu>(generatedDir + "/" + ASMLiteGeneratedOwnershipPolicy.PresetsMenuFileName);
+            var fx = avatar.baseAnimationLayers?
+                .FirstOrDefault(layer => layer.type == VRCAvatarDescriptor.AnimLayerType.FX).animatorController as AnimatorController;
+            bool menuDelivered = component != null && presets?.controls != null && presets.controls.Count == component.slotCount
+                && presets.controls.All(control => control?.type == VRCExpressionsMenu.Control.ControlType.SubMenu && control.subMenu != null)
+                && avatar.expressionsMenu?.controls != null
+                && avatar.expressionsMenu.controls.Any(control => control?.type == VRCExpressionsMenu.Control.ControlType.SubMenu && control.subMenu == presets);
+            bool parametersDelivered = ASMLiteBuilder.VerifyDirectParameters(component, avatar, fx, generatedDir);
+            bool fxDelivered = fx != null && avatar.baseAnimationLayers.Any(layer =>
+                layer.type == VRCAvatarDescriptor.AnimLayerType.FX && !layer.isDefault && layer.animatorController == fx);
+            if (!menuDelivered || !parametersDelivered || !fxDelivered)
             {
-                failureMessage = "[ASM-Lite] Detach verification failed because ASM-Lite runtime markers were not present after direct delivery.";
+                failureMessage = $"[ASM-Lite] Detach verification failed because required direct-delivery content was missing (menu: {menuDelivered}, parameters: {parametersDelivered}, FX: {fxDelivered}).";
                 failureContext = avatar.gameObject.name;
                 return false;
             }
@@ -147,7 +174,7 @@ namespace ASMLite.Editor
                 }
             }
 
-            var detachedState = ASMLiteWindow.GetAsmLiteToolState(avatar, null);
+            var detachedState = ASMLiteInstallationStateService.Resolve(avatar, null);
             if (detachedState != expectedDetachedState)
             {
                 failureMessage = $"[ASM-Lite] Detach verification failed because tool-state classification did not resolve to {expectedDetachedState} after direct delivery.";
@@ -164,33 +191,18 @@ namespace ASMLite.Editor
             ASMLiteComponent component,
             VRCAvatarDescriptor avatar,
             ASMLiteInstallationState beforeState,
+            string expectedPath,
+            ASMLiteInstallationState detachedBaselineState,
             out string failureMessage,
             out string failureContext)
         {
-            if (beforeState == ASMLiteInstallationState.Vendorized)
-            {
-                string expectedVendorizedPath = NormalizeOptionalPath(component != null ? component.vendorizedGeneratedAssetsPath : string.Empty);
-                if (!VerifyComponentVendorizedState(component, expectedUseVendorized: true, expectedPath: expectedVendorizedPath, out failureMessage, out failureContext))
-                    return false;
-
-                if (ASMLiteWindow.GetAsmLiteToolState(avatar, null) != ASMLiteInstallationState.Vendorized)
-                {
-                    failureMessage = "[ASM-Lite] Detach rollback failed because the detached avatar state no longer resolved to Vendorized after restoring the attached vendorized baseline.";
-                    failureContext = "toolState";
-                    return false;
-                }
-
-                failureMessage = string.Empty;
-                failureContext = string.Empty;
-                return true;
-            }
-
-            if (!VerifyComponentVendorizedState(component, expectedUseVendorized: false, expectedPath: string.Empty, out failureMessage, out failureContext))
+            bool vendorized = beforeState == ASMLiteInstallationState.Vendorized;
+            if (!VerifyComponentVendorizedState(component, vendorized, expectedPath, out failureMessage, out failureContext))
                 return false;
 
-            if (ASMLiteWindow.GetAsmLiteToolState(avatar, null) != ASMLiteInstallationState.NotInstalled)
+            if (ASMLiteInstallationStateService.Resolve(avatar, null) != detachedBaselineState)
             {
-                failureMessage = "[ASM-Lite] Detach rollback failed because detached runtime markers still remained on the avatar after restoring the attached package-managed baseline.";
+                failureMessage = "[ASM-Lite] Detach rollback failed because the descriptor did not recover its original runtime-marker state.";
                 failureContext = "toolState";
                 return false;
             }
@@ -209,7 +221,7 @@ namespace ASMLite.Editor
             if (!VerifyComponentVendorizedState(component, expectedUseVendorized: false, expectedPath: string.Empty, out failureMessage, out failureContext))
                 return false;
 
-            if (!VerifyLiveFullControllerReferencesUnderPrefix(component, ASMLiteAssetPaths.GeneratedDir, out failureMessage, out failureContext))
+            if (!VerifyLiveFullControllerReferencesUnderPrefix(component, ASMLiteAssetPaths.ResolveGeneratedDirectory(component), out failureMessage, out failureContext))
                 return false;
 
             if (ResolveToolState(avatar, component) != ASMLiteInstallationState.PackageManaged)
@@ -274,9 +286,10 @@ namespace ASMLite.Editor
             }
 
             string normalizedExpectedPrefix = NormalizeOptionalPath(expectedPrefix);
-            if (!PathStartsWith(snapshot.ControllerAssetPath, normalizedExpectedPrefix)
-                || !PathStartsWith(snapshot.MenuAssetPath, normalizedExpectedPrefix)
-                || !PathStartsWith(snapshot.ParametersAssetPath, normalizedExpectedPrefix))
+            if (snapshot.ControllersArraySize == 0 || snapshot.MenusArraySize == 0
+                || !ASMLiteGeneratedOwnershipPolicy.PathStartsWith(snapshot.ControllerAssetPath, normalizedExpectedPrefix)
+                || !ASMLiteGeneratedOwnershipPolicy.PathStartsWith(snapshot.MenuAssetPath, normalizedExpectedPrefix)
+                || !ASMLiteGeneratedOwnershipPolicy.PathStartsWith(snapshot.ParametersAssetPath, normalizedExpectedPrefix))
             {
                 failureMessage = "[ASM-Lite] Lifecycle transaction verification failed because live FullController references were not retargeted to the expected generated-assets prefix.";
                 failureContext = normalizedExpectedPrefix;
@@ -290,138 +303,18 @@ namespace ASMLite.Editor
 
         private static bool HasAvatarGeneratedReferencesUnderPrefix(VRCAvatarDescriptor avatar, string prefix)
         {
-            if (avatar == null)
+            if (avatar == null || string.IsNullOrEmpty(prefix))
                 return false;
 
-            string normalizedPrefix = NormalizeOptionalPath(prefix);
-            if (string.IsNullOrWhiteSpace(normalizedPrefix))
-                return false;
-
-            string exprPath = NormalizeOptionalPath(avatar.expressionParameters ? AssetDatabase.GetAssetPath(avatar.expressionParameters) : string.Empty);
-            if (PathStartsWith(exprPath, normalizedPrefix))
-                return true;
-
-            string menuPath = NormalizeOptionalPath(avatar.expressionsMenu ? AssetDatabase.GetAssetPath(avatar.expressionsMenu) : string.Empty);
-            if (PathStartsWith(menuPath, normalizedPrefix) || MenuReferencesPrefix(avatar.expressionsMenu, normalizedPrefix))
-                return true;
-
-            for (int i = 0; i < avatar.baseAnimationLayers.Length; i++)
-            {
-                string controllerPath = NormalizeOptionalPath(avatar.baseAnimationLayers[i].animatorController
-                    ? AssetDatabase.GetAssetPath(avatar.baseAnimationLayers[i].animatorController)
-                    : string.Empty);
-                if (PathStartsWith(controllerPath, normalizedPrefix))
-                    return true;
-            }
-
-            return false;
-        }
-
-        private static bool HasAsmLiteRuntimeMarkers(VRCAvatarDescriptor avatar)
-        {
-            if (avatar == null)
-                return false;
-
-            var expr = avatar.expressionParameters;
-            if (expr?.parameters != null)
-            {
-                for (int i = 0; i < expr.parameters.Length; i++)
-                {
-                    var parameter = expr.parameters[i];
-                    if (parameter == null || string.IsNullOrWhiteSpace(parameter.name))
-                        continue;
-                    if (parameter.name.StartsWith("ASMLite_", StringComparison.Ordinal)
-                        || string.Equals(parameter.name, ASMLiteBuilder.CtrlParam, StringComparison.Ordinal))
-                        return true;
-                }
-            }
-
-            for (int i = 0; i < avatar.baseAnimationLayers.Length; i++)
-            {
-                var controller = avatar.baseAnimationLayers[i].animatorController as AnimatorController;
-                if (controller == null)
-                    continue;
-
-                for (int layerIndex = 0; layerIndex < controller.layers.Length; layerIndex++)
-                {
-                    if (controller.layers[layerIndex].name.StartsWith("ASMLite_", StringComparison.Ordinal))
-                        return true;
-                }
-
-                for (int parameterIndex = 0; parameterIndex < controller.parameters.Length; parameterIndex++)
-                {
-                    string parameterName = controller.parameters[parameterIndex].name;
-                    if (string.IsNullOrWhiteSpace(parameterName))
-                        continue;
-                    if (parameterName.StartsWith("ASMLite_", StringComparison.Ordinal)
-                        || string.Equals(parameterName, ASMLiteBuilder.CtrlParam, StringComparison.Ordinal))
-                        return true;
-                }
-            }
-
-            if (avatar.expressionsMenu?.controls != null)
-            {
-                for (int i = 0; i < avatar.expressionsMenu.controls.Count; i++)
-                {
-                    var control = avatar.expressionsMenu.controls[i];
-                    if (control == null || control.type != VRCExpressionsMenu.Control.ControlType.SubMenu)
-                        continue;
-
-                    if (string.Equals(control.name, ASMLiteBuilder.DefaultRootControlName, StringComparison.Ordinal))
-                        return true;
-
-                    string subPath = control.subMenu ? AssetDatabase.GetAssetPath(control.subMenu)?.Replace('\\', '/') : string.Empty;
-                    if (!string.IsNullOrWhiteSpace(subPath)
-                        && (subPath.IndexOf("ASMLite_", StringComparison.OrdinalIgnoreCase) >= 0
-                            || subPath.IndexOf("/ASM-Lite/", StringComparison.OrdinalIgnoreCase) >= 0
-                            || subPath.IndexOf("/com.staples.asm-lite/", StringComparison.OrdinalIgnoreCase) >= 0))
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            return false;
+            return ASMLiteGeneratedOwnershipPolicy.HasDescriptorGeneratedReferencesUnderPrefix(avatar, prefix)
+                || (avatar.specialAnimationLayers != null && avatar.specialAnimationLayers.Any(layer =>
+                    layer.animatorController != null
+                    && ASMLiteGeneratedOwnershipPolicy.PathStartsWith(AssetDatabase.GetAssetPath(layer.animatorController), prefix)));
         }
 
         private static ASMLiteInstallationState ResolveToolState(VRCAvatarDescriptor avatar, ASMLiteComponent component)
         {
-            return ASMLiteWindow.GetAsmLiteToolState(avatar, component);
-        }
-
-        private static bool PathStartsWith(string assetPath, string prefix)
-        {
-            if (string.IsNullOrWhiteSpace(assetPath) || string.IsNullOrWhiteSpace(prefix))
-                return false;
-
-            return assetPath.StartsWith(prefix.TrimEnd('/'), StringComparison.Ordinal);
-        }
-
-        private static bool MenuReferencesPrefix(VRCExpressionsMenu menu, string prefix)
-        {
-            return MenuReferencesPrefix(menu, prefix, new HashSet<VRCExpressionsMenu>());
-        }
-
-        private static bool MenuReferencesPrefix(
-            VRCExpressionsMenu menu,
-            string prefix,
-            HashSet<VRCExpressionsMenu> visited)
-        {
-            if (menu == null || visited == null || !visited.Add(menu) || menu.controls == null)
-                return false;
-
-            for (int i = 0; i < menu.controls.Count; i++)
-            {
-                var control = menu.controls[i];
-                if (control?.subMenu == null)
-                    continue;
-
-                string subMenuPath = NormalizeOptionalPath(AssetDatabase.GetAssetPath(control.subMenu));
-                if (PathStartsWith(subMenuPath, prefix) || MenuReferencesPrefix(control.subMenu, prefix, visited))
-                    return true;
-            }
-
-            return false;
+            return ASMLiteInstallationStateService.Resolve(avatar, component);
         }
 
         private static string NormalizeOptionalPath(string path)

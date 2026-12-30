@@ -1,8 +1,7 @@
 using UnityEngine;
 using VRC.SDKBase;
 #if UNITY_EDITOR
-using System.Reflection;
-using System.Text;
+ using System.Reflection;
 #endif
 
 namespace ASMLite
@@ -191,6 +190,9 @@ namespace ASMLite
         [SerializeField]
         public string[] excludedParameterNames = new string[0];
 
+        [SerializeField]
+        public bool includeGoGoLocoEmoteParameters;
+
         /// <summary>
         /// When true, ASM-Lite keeps a vendorized mirror of generated payload assets
         /// under the project Assets folder and rewires the live FullController payload
@@ -208,167 +210,10 @@ namespace ASMLite
         public string vendorizedGeneratedAssetsPath = "";
 
 #if UNITY_EDITOR
-        // ─── Reflection cache ─────────────────────────────────────────────────
-
-        /// <summary>
-        /// Cached reference to ASMLiteBuilder.Build to avoid repeated reflection
-        /// lookups on every preprocess call.
-        /// </summary>
-        private static MethodInfo s_buildMethod;
-        private static MethodInfo s_getLatestBuildDiagnosticMethod;
-
-        private static System.Type GetBuilderType()
-        {
-            return System.Type.GetType("ASMLite.Editor.ASMLiteBuilder, ASMLite.Editor");
-        }
-
-        /// <summary>
-        /// Resolves and caches a reference to the ASMLiteBuilder.Build static method.
-        /// Returns null if the editor assembly is not loaded or the method is not found.
-        /// </summary>
-        private static MethodInfo GetBuildMethod()
-        {
-            if (s_buildMethod != null)
-                return s_buildMethod;
-
-            var type = GetBuilderType();
-            if (type == null)
-                return null;
-
-            s_buildMethod = type.GetMethod(
-                "Build",
-                BindingFlags.Public | BindingFlags.Static);
-
-            return s_buildMethod;
-        }
-
-        private static MethodInfo GetLatestBuildDiagnosticMethod()
-        {
-            if (s_getLatestBuildDiagnosticMethod != null)
-                return s_getLatestBuildDiagnosticMethod;
-
-            var type = GetBuilderType();
-            if (type == null)
-                return null;
-
-            s_getLatestBuildDiagnosticMethod = type.GetMethod(
-                "GetLatestBuildDiagnosticResult",
-                BindingFlags.NonPublic | BindingFlags.Static);
-
-            return s_getLatestBuildDiagnosticMethod;
-        }
-
-        private static bool ReadBoolProperty(object instance, string name, bool fallback)
-        {
-            if (instance == null)
-                return fallback;
-
-            var property = instance.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (property == null)
-                return fallback;
-
-            if (!(property.GetValue(instance) is bool value))
-                return fallback;
-
-            return value;
-        }
-
-        private static string ReadStringProperty(object instance, string name)
-        {
-            if (instance == null)
-                return string.Empty;
-
-            var property = instance.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            if (property == null)
-                return string.Empty;
-
-            return property.GetValue(instance) as string ?? string.Empty;
-        }
-
-        private static object ReadObjectProperty(object instance, string name)
-        {
-            if (instance == null)
-                return null;
-
-            var property = instance.GetType().GetProperty(name, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-            return property?.GetValue(instance);
-        }
-
-        private static void AppendDiagnosticLog(StringBuilder builder, object diagnosticObject, bool includeBuildDiagnosticPrefix)
-        {
-            if (builder == null || diagnosticObject == null)
-                return;
-
-            if (ReadBoolProperty(diagnosticObject, "Success", fallback: true))
-                return;
-
-            string code = ReadStringProperty(diagnosticObject, "Code");
-            string message = ReadStringProperty(diagnosticObject, "Message");
-            string contextPath = ReadStringProperty(diagnosticObject, "ContextPath");
-            string remediation = ReadStringProperty(diagnosticObject, "Remediation");
-
-            if (includeBuildDiagnosticPrefix)
-            {
-                builder.Append("[ASM-Lite] Build diagnostic ");
-                builder.Append(code);
-                builder.Append(": ");
-                builder.Append(message);
-            }
-            else
-            {
-                builder.Append(code);
-                builder.Append(": ");
-                builder.Append(message);
-            }
-
-            if (!string.IsNullOrWhiteSpace(contextPath))
-                builder.Append($" Context: '{contextPath}'.");
-            if (!string.IsNullOrWhiteSpace(remediation))
-                builder.Append($" Remediation: {remediation}");
-
-            var innerDiagnostic = ReadObjectProperty(diagnosticObject, "InnerDiagnostic");
-            if (innerDiagnostic != null && !ReadBoolProperty(innerDiagnostic, "Success", fallback: true))
-            {
-                string innerCode = ReadStringProperty(innerDiagnostic, "Code");
-                string innerContextPath = ReadStringProperty(innerDiagnostic, "ContextPath");
-                string innerRemediation = ReadStringProperty(innerDiagnostic, "Remediation");
-
-                builder.Append(" Inner: ");
-                builder.Append(innerCode);
-                if (!string.IsNullOrWhiteSpace(innerContextPath))
-                    builder.Append($" ({innerContextPath})");
-                builder.Append('.');
-                if (!string.IsNullOrWhiteSpace(innerRemediation))
-                    builder.Append($" Inner Remediation: {innerRemediation}");
-            }
-        }
-
-        private static void LogBuildFailureDiagnosticFromBuilder()
-        {
-            var diagnosticMethod = GetLatestBuildDiagnosticMethod();
-            if (diagnosticMethod == null)
-                return;
-
-            object diagnosticObject;
-            try
-            {
-                diagnosticObject = diagnosticMethod.Invoke(null, null);
-            }
-            catch
-            {
-                return;
-            }
-
-            if (diagnosticObject == null)
-                return;
-
-            if (ReadBoolProperty(diagnosticObject, "Success", fallback: true))
-                return;
-
-            var diagnosticLog = new StringBuilder();
-            AppendDiagnosticLog(diagnosticLog, diagnosticObject, includeBuildDiagnosticPrefix: true);
-            Debug.LogError(diagnosticLog.ToString());
-        }
+        // The runtime assembly cannot reference the editor assembly directly.
+        private static readonly MethodInfo ReconcileMethod =
+            System.Type.GetType("ASMLite.Editor.ASMLiteBuilder, ASMLite.Editor")
+                ?.GetMethod("ReconcileAfterVrcFury", BindingFlags.Public | BindingFlags.Static);
 #endif
 
         // ─── IPreprocessCallbackBehaviour ─────────────────────────────────────
@@ -380,15 +225,13 @@ namespace ASMLite
         /// main build (VrcfAvatarPreprocessor, callbackOrder=int.MinValue). Lower values
         /// run earlier within the IPreprocessCallbackBehaviour phase.
         ///
-        /// ASM-Lite uses this callback to regenerate its stub assets so the prefab's
-        /// VRCFury FullController payload can consume those assets as the delivery path.
+        /// VRCFury has already consumed the FullController. Only its merged output
+        /// can be updated here, not the assets referenced by the authoring scene.
         /// </summary>
         public int PreprocessOrder => -10;
 
         /// <summary>
-        /// Called by the VRChat SDK before avatar upload. Delegates to ASMLiteBuilder
-        /// to regenerate generated assets used by ASM-Lite's VRCFury FullController
-        /// delivery wiring.
+        /// Refresh the merged slot drivers and schema for parameters added during the build.
         ///
         /// Note: deterministic VRCFury Toggle global-name enrollment runs earlier in the
         /// build-request callback phase (ASMLiteToggleBuildRequestedCallback) and restores
@@ -397,22 +240,17 @@ namespace ASMLite
         public bool OnPreprocess()
         {
 #if UNITY_EDITOR
-            // Call ASMLiteBuilder.Build via cached reflection to avoid a hard
-            // compile-time dependency from the runtime assembly onto the editor assembly.
-            var buildMethod = GetBuildMethod();
-            if (buildMethod == null)
+            if (ReconcileMethod == null)
             {
-                Debug.LogError("[ASM-Lite] ASMLiteBuilder.Build method not found. Is the Editor assembly loaded?");
+                Debug.LogError("[ASM-Lite] ASMLiteBuilder.ReconcileAfterVrcFury not found. Is the Editor assembly loaded?");
                 return false;
             }
 
             try
             {
-                object result = buildMethod.Invoke(null, new object[] { this });
-                int buildCount = result is int intResult ? intResult : -1;
-                if (buildCount < 0)
+                if (!(ReconcileMethod.Invoke(null, new object[] { this }) is bool reconciled) || !reconciled)
                 {
-                    LogBuildFailureDiagnosticFromBuilder();
+                    Debug.LogError("[ASM-Lite] Post-VRCFury FX reconciliation failed.");
                     return false;
                 }
             }
